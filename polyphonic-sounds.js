@@ -1,27 +1,36 @@
 class Extension {
     constructor(runtime) {
         this.runtime = runtime;
-        this.activeSounds = new Map();   // target.id -> Set of { source, gain, panner, finish, soundName }
+        this.activeSounds = new Map();   // target.id -> Set of { source, gain, panner, finish, soundName, fxCleanup }
         this.bufferCache = new Map();    // assetId -> Promise<AudioBuffer>
+        this.effectStates = new Map();   // scopeKey -> { distortion: {...}, echo: {...}, flange: {...} }
+        this.liveFxNodes = new Map();    // scopeKey -> built Web Audio node references
 
         if (runtime && runtime.on) {
-            runtime.on('PROJECT_STOP_ALL', () => this._stopAll());
+            runtime.on('PROJECT_STOP_ALL', () => {
+                this._stopAll();
+                this._teardownAllFx();
+            });
             runtime.on('targetWasRemoved', (target) => {
-                if (target) this._stopTarget(target.id);
+                if (target) {
+                    this._stopTarget(target.id);
+                    this.effectStates.delete(`clone:${target.id}`);
+                    this._teardownScopeFx(`clone:${target.id}`);
+                }
             });
         }
     }
 
     getInfo() {
+        const iconSvg = 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 height=%2224px%22 width=%2224px%22 fill=%22%23ffffff%22%3E%3Cpath d=%22M7.55,19.38Q6.53,18.35 6.53,16.9t1.03-2.47t2.47-1.03q0.57,0 1.08,0.17t0.92,0.51V3.6h5.44V6.87H13.53V16.9q0,1.45-1.03,2.47T10.03,20.4T7.55,19.38Z%22/%3E%3C/svg%3E';
+
         return {
             id: 'polyphonicSounds',
             name: 'Polyphonic & Clone Sounds',
             color1: '#ff6680',
             color2: '#e64d66',
-            // Icon for the extension library and palette header
-            iconURI: 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 height=%2224px%22 width=%2224px%22 fill=%22%23ffffff%22%3E%3Cpath d=%22M7.55,19.38Q6.53,18.35 6.53,16.9t1.03-2.47t2.47-1.03q0.57,0 1.08,0.17t0.92,0.51V3.6h5.44V6.87H13.53V16.9q0,1.45-1.03,2.47T10.03,20.4T7.55,19.38Z%22/%3E%3C/svg%3E',
-            // Icon for individual blocks in the palette/workspace
-            blockIconURI: 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 height=%2224px%22 width=%2224px%22 fill=%22%23ffffff%22%3E%3Cpath d=%22M7.55,19.38Q6.53,18.35 6.53,16.9t1.03-2.47t2.47-1.03q0.57,0 1.08,0.17t0.92,0.51V3.6h5.44V6.87H13.53V16.9q0,1.45-1.03,2.47T10.03,20.4T7.55,19.38Z%22/%3E%3C/svg%3E',
+            iconURI: iconSvg,
+            blockIconURI: iconSvg,
             blocks: [
                 {
                     blockType: 'label',
@@ -66,6 +75,81 @@ class Extension {
                 },
                 {
                     blockType: 'label',
+                    text: 'SFX Toggle (Distortion / Echo / Flange)'
+                },
+                {
+                    opcode: 'setDistortionEnabled',
+                    blockType: 'command',
+                    text: 'set distortion [STATE] for [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setEchoEnabled',
+                    blockType: 'command',
+                    text: 'set echo [STATE] for [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setFlangeEnabled',
+                    blockType: 'command',
+                    text: 'set flange [STATE] for [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    blockType: 'label',
+                    text: 'SFX Properties'
+                },
+                {
+                    opcode: 'setDistortionProperty',
+                    blockType: 'command',
+                    text: 'set distortion [DIST_PROP] to [VALUE] for [SCOPE]',
+                    arguments: {
+                        DIST_PROP: { type: 'string', menu: 'distortionPropMenu', defaultValue: 'amount' },
+                        VALUE: { type: 'number', defaultValue: 50 },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setEchoProperty',
+                    blockType: 'command',
+                    text: 'set echo [ECHO_PROP] to [VALUE] for [SCOPE]',
+                    arguments: {
+                        ECHO_PROP: { type: 'string', menu: 'echoPropMenu', defaultValue: 'delay' },
+                        VALUE: { type: 'number', defaultValue: 0.25 },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setFlangeProperty',
+                    blockType: 'command',
+                    text: 'set flange [FLANGE_PROP] to [VALUE] for [SCOPE]',
+                    arguments: {
+                        FLANGE_PROP: { type: 'string', menu: 'flangePropMenu', defaultValue: 'rate' },
+                        VALUE: { type: 'number', defaultValue: 1.5 },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'getSfxValue',
+                    blockType: 'reporter',
+                    text: 'sfx [EFFECT] [READ_PROP] for [SCOPE]',
+                    arguments: {
+                        EFFECT: { type: 'string', menu: 'effectMenu', defaultValue: 'distortion' },
+                        READ_PROP: { type: 'string', menu: 'readPropMenu', defaultValue: 'enabled' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    blockType: 'label',
                     text: 'Clone Sound Management'
                 },
                 {
@@ -99,12 +183,63 @@ class Extension {
                         { text: 'pitch (semitones)', value: 'pitch' },
                         { text: 'pan (-100 to 100)', value: 'pan' }
                     ]
+                },
+                toggleMenu: {
+                    items: [
+                        { text: 'on', value: 'on' },
+                        { text: 'off', value: 'off' }
+                    ]
+                },
+                scopeMenu: {
+                    items: [
+                        { text: 'this clone', value: 'this clone' },
+                        { text: 'whole sprite', value: 'whole sprite' }
+                    ]
+                },
+                effectMenu: {
+                    items: [
+                        { text: 'distortion', value: 'distortion' },
+                        { text: 'echo', value: 'echo' },
+                        { text: 'flange', value: 'flange' }
+                    ]
+                },
+                distortionPropMenu: {
+                    items: [
+                        { text: 'amount (0-100)', value: 'amount' },
+                        { text: 'mix (0-100)', value: 'mix' }
+                    ]
+                },
+                echoPropMenu: {
+                    items: [
+                        { text: 'delay (sec)', value: 'delay' },
+                        { text: 'feedback (0-90%)', value: 'feedback' },
+                        { text: 'mix (0-100)', value: 'mix' }
+                    ]
+                },
+                flangePropMenu: {
+                    items: [
+                        { text: 'rate (Hz)', value: 'rate' },
+                        { text: 'depth (0-100)', value: 'depth' },
+                        { text: 'feedback (0-90%)', value: 'feedback' },
+                        { text: 'mix (0-100)', value: 'mix' }
+                    ]
+                },
+                readPropMenu: {
+                    items: [
+                        { text: 'enabled', value: 'enabled' },
+                        { text: 'amount', value: 'amount' },
+                        { text: 'delay', value: 'delay' },
+                        { text: 'feedback', value: 'feedback' },
+                        { text: 'rate', value: 'rate' },
+                        { text: 'depth', value: 'depth' },
+                        { text: 'mix', value: 'mix' }
+                    ]
                 }
             }
         };
     }
 
-    /* ---------- Menu ---------- */
+    /* ---------- Menu & Scope Helpers ---------- */
 
     _getSoundsMenu() {
         const target = this.runtime.getEditingTarget() || this.runtime.getTargetForStage();
@@ -112,6 +247,214 @@ class Extension {
             return target.sprite.sounds.map(s => ({ text: s.name, value: s.name }));
         }
         return [{ text: '', value: '' }];
+    }
+
+    _getScopeKey(target, scopeArg) {
+        if (!target) return 'global';
+        if (String(scopeArg) === 'whole sprite' && target.sprite) {
+            return `sprite:${target.sprite.id}`;
+        }
+        return `clone:${target.id}`;
+    }
+
+    _getEffectState(scopeKey) {
+        if (!this.effectStates.has(scopeKey)) {
+            this.effectStates.set(scopeKey, {
+                distortion: { enabled: false, amount: 50, mix: 100 },
+                echo: { enabled: false, delay: 0.25, feedback: 40, mix: 45 },
+                flange: { enabled: false, rate: 1.5, depth: 50, feedback: 40, mix: 50 }
+            });
+        }
+        return this.effectStates.get(scopeKey);
+    }
+
+    _resolveReadState(target, scopeArg) {
+        if (!target) return this._getEffectState('global');
+        const cloneKey = `clone:${target.id}`;
+        const spriteKey = target.sprite ? `sprite:${target.sprite.id}` : cloneKey;
+
+        if (String(scopeArg) === 'whole sprite') {
+            return this._getEffectState(spriteKey);
+        }
+        // For "this clone", if clone hasn't overridden, check sprite state for convenience
+        if (this.effectStates.has(cloneKey)) {
+            return this.effectStates.get(cloneKey);
+        }
+        return this._getEffectState(spriteKey);
+    }
+
+    _makeDistortionCurve(amount) {
+        const k = Math.max(0, Math.min(100, Number(amount) || 0)) * 4;
+        const samples = 44100;
+        const curve = new Float32Array(samples);
+        const deg = Math.PI / 180;
+        for (let i = 0; i < samples; ++i) {
+            const x = (i * 2) / samples - 1;
+            curve[i] = k === 0
+                ? x
+                : ((3 + k) * x * 20 * deg) / (Math.PI + k * Math.abs(x));
+        }
+        return curve;
+    }
+
+    _syncLiveFx(scopeKey) {
+        const live = this.liveFxNodes.get(scopeKey);
+        if (!live) return;
+        const state = this._getEffectState(scopeKey);
+        const ctx = live.audioContext;
+        const now = ctx.currentTime;
+
+        // Distortion
+        const d = state.distortion;
+        live.distortionShaper.curve = this._makeDistortionCurve(d.amount);
+        live.distortionWet.gain.setTargetAtTime(d.enabled ? (d.mix / 100) : 0, now, 0.015);
+        live.distortionDry.gain.setTargetAtTime(d.enabled ? (1 - d.mix / 100) : 1, now, 0.015);
+
+        // Echo
+        const e = state.echo;
+        const clampedDelay = Math.max(0.01, Math.min(2.0, Number(e.delay) || 0.25));
+        const clampedEchoFb = Math.max(0, Math.min(0.9, (Number(e.feedback) || 0) / 100));
+        live.echoDelay.delayTime.setTargetAtTime(clampedDelay, now, 0.015);
+        live.echoFeedback.gain.setTargetAtTime(e.enabled ? clampedEchoFb : 0, now, 0.015);
+        live.echoWet.gain.setTargetAtTime(e.enabled ? (e.mix / 100) : 0, now, 0.015);
+
+        // Flange
+        const f = state.flange;
+        const rate = Math.max(0.05, Math.min(20, Number(f.rate) || 1.5));
+        const depthSec = (Math.max(0, Math.min(100, Number(f.depth) || 0)) / 100) * 0.008;
+        const flangeFb = Math.max(0, Math.min(0.9, (Number(f.feedback) || 0) / 100));
+        live.flangeLfo.frequency.setTargetAtTime(rate, now, 0.015);
+        live.flangeDepthGain.gain.setTargetAtTime(f.enabled ? depthSec : 0, now, 0.015);
+        live.flangeFeedback.gain.setTargetAtTime(f.enabled ? flangeFb : 0, now, 0.015);
+        live.flangeWet.gain.setTargetAtTime(f.enabled ? (f.mix / 100) : 0, now, 0.015);
+        live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - f.mix / 100) : 1, now, 0.015);
+    }
+
+    _buildFxChainForScope(scopeKey, audioContext, destinationNode) {
+        const existing = this.liveFxNodes.get(scopeKey);
+        if (existing && existing.audioContext === audioContext) {
+            this._syncLiveFx(scopeKey);
+            return existing;
+        }
+        if (existing) {
+            this._teardownScopeFx(scopeKey);
+        }
+
+        const inputNode = audioContext.createGain();
+        const outputNode = audioContext.createGain();
+
+        // 1. Distortion stage (parallel dry/wet)
+        const distIn = audioContext.createGain();
+        const distOut = audioContext.createGain();
+        const distortionShaper = audioContext.createWaveShaper();
+        distortionShaper.oversample = '2x';
+        const distortionWet = audioContext.createGain();
+        const distortionDry = audioContext.createGain();
+
+        inputNode.connect(distIn);
+        distIn.connect(distortionDry);
+        distortionDry.connect(distOut);
+
+        distIn.connect(distortionShaper);
+        distortionShaper.connect(distortionWet);
+        distortionWet.connect(distOut);
+
+        // 2. Echo stage (series dry + feedback delay wet)
+        const echoIn = audioContext.createGain();
+        const echoOut = audioContext.createGain();
+        const echoDelay = audioContext.createDelay(2.5);
+        const echoFeedback = audioContext.createGain();
+        const echoWet = audioContext.createGain();
+
+        distOut.connect(echoIn);
+        echoIn.connect(echoOut); // dry signal passes through
+
+        echoIn.connect(echoDelay);
+        echoDelay.connect(echoFeedback);
+        echoFeedback.connect(echoDelay);
+        echoDelay.connect(echoWet);
+        echoWet.connect(echoOut);
+
+        // 3. Flange stage (parallel dry/wet modulated short delay)
+        const flangeIn = audioContext.createGain();
+        const flangeBaseDelay = audioContext.createDelay(0.05);
+        flangeBaseDelay.delayTime.value = 0.004;
+        const flangeLfo = audioContext.createOscillator();
+        flangeLfo.type = 'sine';
+        const flangeDepthGain = audioContext.createGain();
+        const flangeFeedback = audioContext.createGain();
+        const flangeWet = audioContext.createGain();
+        const flangeDry = audioContext.createGain();
+
+        echoOut.connect(flangeIn);
+        flangeIn.connect(flangeDry);
+        flangeDry.connect(outputNode);
+
+        flangeLfo.connect(flangeDepthGain);
+        flangeDepthGain.connect(flangeBaseDelay.delayTime);
+        flangeIn.connect(flangeBaseDelay);
+        flangeBaseDelay.connect(flangeFeedback);
+        flangeFeedback.connect(flangeBaseDelay);
+        flangeBaseDelay.connect(flangeWet);
+        flangeWet.connect(outputNode);
+
+        outputNode.connect(destinationNode);
+        flangeLfo.start(0);
+
+        const bundle = {
+            audioContext,
+            inputNode,
+            outputNode,
+            distortionShaper,
+            distortionWet,
+            distortionDry,
+            echoDelay,
+            echoFeedback,
+            echoWet,
+            flangeLfo,
+            flangeDepthGain,
+            flangeFeedback,
+            flangeWet,
+            flangeDry
+        };
+
+        this.liveFxNodes.set(scopeKey, bundle);
+        this._syncLiveFx(scopeKey);
+        return bundle;
+    }
+
+    _teardownScopeFx(scopeKey) {
+        const bundle = this.liveFxNodes.get(scopeKey);
+        if (!bundle) return;
+        try { bundle.flangeLfo.stop(); } catch (e) { /* already stopped */ }
+        Object.values(bundle).forEach((node) => {
+            if (node && typeof node.disconnect === 'function') {
+                try { node.disconnect(); } catch (e) { /* ignore */ }
+            }
+        });
+        this.liveFxNodes.delete(scopeKey);
+    }
+
+    _teardownAllFx() {
+        Array.from(this.liveFxNodes.keys()).forEach((key) => this._teardownScopeFx(key));
+    }
+
+    _setEffectEnabled(effectName, args, util) {
+        if (!util || !util.target) return;
+        const scopeKey = this._getScopeKey(util.target, args.SCOPE);
+        const state = this._getEffectState(scopeKey);
+        state[effectName].enabled = String(args.STATE) === 'on';
+        this._syncLiveFx(scopeKey);
+    }
+
+    _setEffectProp(effectName, propName, value, scopeArg, util) {
+        if (!util || !util.target) return;
+        const scopeKey = this._getScopeKey(util.target, scopeArg);
+        const state = this._getEffectState(scopeKey);
+        const num = Number(value);
+        if (Number.isNaN(num)) return;
+        state[effectName][propName] = num;
+        this._syncLiveFx(scopeKey);
     }
 
     /* ---------- Blocks ---------- */
@@ -153,6 +496,44 @@ class Extension {
                 } catch (e) { /* ignore modification errors */ }
             }
         });
+    }
+
+    setDistortionEnabled(args, util) {
+        this._setEffectEnabled('distortion', args, util);
+    }
+
+    setEchoEnabled(args, util) {
+        this._setEffectEnabled('echo', args, util);
+    }
+
+    setFlangeEnabled(args, util) {
+        this._setEffectEnabled('flange', args, util);
+    }
+
+    setDistortionProperty(args, util) {
+        this._setEffectProp('distortion', String(args.DIST_PROP), args.VALUE, args.SCOPE, util);
+    }
+
+    setEchoProperty(args, util) {
+        this._setEffectProp('echo', String(args.ECHO_PROP), args.VALUE, args.SCOPE, util);
+    }
+
+    setFlangeProperty(args, util) {
+        this._setEffectProp('flange', String(args.FLANGE_PROP), args.VALUE, args.SCOPE, util);
+    }
+
+    getSfxValue(args, util) {
+        const target = (util && util.target) || this.runtime.getEditingTarget() || this.runtime.getTargetForStage();
+        const effectKey = String(args.EFFECT);
+        const propKey = String(args.READ_PROP);
+        const state = this._resolveReadState(target, args.SCOPE);
+        const eff = state[effectKey];
+        if (!eff) return 0;
+
+        if (propKey === 'enabled') {
+            return eff.enabled ? 'on' : 'off';
+        }
+        return Object.prototype.hasOwnProperty.call(eff, propKey) ? eff[propKey] : 0;
     }
 
     stopCloneSounds(args, util) {
@@ -262,18 +643,41 @@ class Extension {
                     const panner = audioContext.createStereoPanner();
                     panner.pan.value = pan;
 
+                    const finalDest = audioEngine.inputNode || audioContext.destination;
+                    const cloneKey = `clone:${cloneId}`;
+                    const spriteKey = target.sprite ? `sprite:${target.sprite.id}` : cloneKey;
+                    const cloneState = this._getEffectState(cloneKey);
+                    const spriteState = this._getEffectState(spriteKey);
+
+                    const anySpriteFx = spriteState.distortion.enabled || spriteState.echo.enabled || spriteState.flange.enabled;
+                    const anyCloneFx = cloneState.distortion.enabled || cloneState.echo.enabled || cloneState.flange.enabled;
+
+                    let chainTail = finalDest;
+                    const builtChains = [];
+
+                    if (anySpriteFx) {
+                        const spriteFx = this._buildFxChainForScope(spriteKey, audioContext, chainTail);
+                        chainTail = spriteFx.inputNode;
+                        builtChains.push(spriteFx);
+                    }
+                    if (anyCloneFx) {
+                        const cloneFx = this._buildFxChainForScope(cloneKey, audioContext, chainTail);
+                        chainTail = cloneFx.inputNode;
+                        builtChains.push(cloneFx);
+                    }
+
                     source.connect(gain);
                     gain.connect(panner);
-                    panner.connect(audioEngine.inputNode || audioContext.destination);
+                    panner.connect(chainTail);
 
-                    const entry = { 
-                        source, 
-                        gain, 
-                        panner, 
+                    const entry = {
+                        source,
+                        gain,
+                        panner,
                         finish: () => {
                             onEndedCallback();
-                        }, 
-                        soundName 
+                        },
+                        soundName
                     };
 
                     if (!this.activeSounds.has(cloneId)) {
@@ -287,7 +691,11 @@ class Extension {
                             set.delete(entry);
                             if (set.size === 0) this.activeSounds.delete(cloneId);
                         }
-                        try { source.disconnect(); gain.disconnect(); panner.disconnect(); } catch (e) { /* ignore */ }
+                        try {
+                            source.disconnect();
+                            gain.disconnect();
+                            panner.disconnect();
+                        } catch (e) { /* ignore */ }
                         onEndedCallback();
                     };
 
@@ -331,10 +739,8 @@ window.tempExt = {
         name: 'polyphonicSounds.name',
         description: 'polyphonicSounds.description',
         extensionId: 'polyphonicSounds',
-        // Tab / category icon displayed in the left coding menu
-        iconURL: 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 height=%2224px%22 width=%2224px%22 fill=%22%23ffffff%22%3E%3Cpath d=%22M7.55,19.38Q6.53,18.35 6.53,16.9t1.03-2.47t2.47-1.03q0.57,0 1.08,0.17t0.92,0.51V3.6h5.44V6.87H13.53V16.9q0,1.45-1.03,2.47T10.03,20.4T7.55,19.38Z%22/%3E%3C/svg%3E',
-        // Inset icon fallback for sidebar alignment
-        insetIconURL: 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 height=%2224px%22 width=%2224px%22 fill=%22%23ffffff%22%3E%3Cpath d=%22M7.55,19.38Q6.53,18.35 6.53,16.9t1.03-2.47t2.47-1.03q0.57,0 1.08,0.17t0.92,0.51V3.6h5.44V6.87H13.53V16.9q0,1.45-1.03,2.47T10.03,20.4T7.55,19.38Z%22/%3E%3C/svg%3E',
+        iconURL: 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 height=%2224px%22 width=%2224px%22 fill=%22%23e3e3e3%22%3E%3Cpath d=%22M7.55,19.38Q6.53,18.35 6.53,16.9t1.03-2.47t2.47-1.03q0.57,0 1.08,0.17t0.92,0.51V3.6h5.44V6.87H13.53V16.9q0,1.45-1.03,2.47T10.03,20.4T7.55,19.38Z%22/%3E%3C/svg%3E',
+        insetIconURL: 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 height=%2224px%22 width=%2224px%22 fill=%22%23e3e3e3%22%3E%3Cpath d=%22M7.55,19.38Q6.53,18.35 6.53,16.9t1.03-2.47t2.47-1.03q0.57,0 1.08,0.17t0.92,0.51V3.6h5.44V6.87H13.53V16.9q0,1.45-1.03,2.47T10.03,20.4T7.55,19.38Z%22/%3E%3C/svg%3E',
         featured: true,
         disabled: false,
         collaborator: ''
@@ -342,7 +748,7 @@ window.tempExt = {
     l10n: {
         en: {
             'polyphonicSounds.name': 'Polyphonic & Clone Sounds',
-            'polyphonicSounds.description': 'Play overlapping sounds with volume, pitch, pan, loop controls, dynamic property changes, and target-specific stop actions.'
+            'polyphonicSounds.description': 'Play overlapping sounds with volume, pitch, pan, loop controls, clone/sprite SFX chains, and live modifiers.'
         }
     }
 };
