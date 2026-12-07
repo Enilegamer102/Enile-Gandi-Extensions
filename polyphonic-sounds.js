@@ -339,15 +339,28 @@ class Extension {
         };
     }
 
+    _turnOffAllEffectsInState(state) {
+        if (!state) return;
+        Object.keys(state).forEach((key) => {
+            if (state[key] && typeof state[key].enabled === 'boolean') {
+                state[key].enabled = false;
+            }
+        });
+    }
+
+    _resetAllEffectsAndTeardown() {
+        this.effectStates.forEach((state, fxKey) => {
+            this._turnOffAllEffectsInState(state);
+            this._syncLiveFx(fxKey);
+        });
+        this._teardownAllFx();
+        this.effectStates.clear();
+    }
+
     _parseToggleState(stateArg) {
         if (typeof stateArg === 'boolean') return stateArg;
         const normalized = String(stateArg ?? '').trim().toLowerCase();
         return normalized === 'on' || normalized === 'true' || normalized === '1';
-    }
-
-    _resetAllEffectsAndTeardown() {
-        this._teardownAllFx();
-        this.effectStates.clear();
     }
 
     _clampPlaybackSpeed(val) {
@@ -1018,8 +1031,9 @@ class Extension {
 
         if (targetEffect === 'all') {
             this.effectStates.set(fxKey, defaults);
+            this._turnOffAllEffectsInState(this.effectStates.get(fxKey));
         } else if (defaults[targetEffect]) {
-            state[targetEffect] = { ...defaults[targetEffect] };
+            state[targetEffect] = { ...defaults[targetEffect], enabled: false };
         }
         this._syncLiveFx(fxKey);
     }
