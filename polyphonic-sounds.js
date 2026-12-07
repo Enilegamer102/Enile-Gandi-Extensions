@@ -3,7 +3,7 @@ class Extension {
         this.runtime = runtime;
         this.activeSounds = new Map();   // target.id -> Set of { source, gain, panner, finish, soundName }
         this.bufferCache = new Map();    // assetId -> Promise<AudioBuffer>
-        this.effectStates = new Map();   // fxKey -> { distortion: {...}, echo: {...}, flange: {...} }
+        this.effectStates = new Map();   // fxKey -> { distortion: {...}, echo: {...}, flange: {...}, eq: {...} }
         this.liveFxNodes = new Map();    // fxKey -> built Web Audio node references
 
         if (runtime && runtime.on) {
@@ -74,7 +74,7 @@ class Extension {
                 },
                 {
                     blockType: 'label',
-                    text: 'SFX Control (Distortion / Echo / Flange)'
+                    text: 'SFX Control (Distortion / Echo / Flange / EQ)'
                 },
                 {
                     opcode: 'setEffectEnabled',
@@ -83,6 +83,16 @@ class Extension {
                     arguments: {
                         EFFECT: { type: 'string', menu: 'effectMenu', defaultValue: 'distortion' },
                         STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'isEffectEnabled',
+                    blockType: 'boolean',
+                    text: '[EFFECT] enabled for sound [TARGET_SOUND] in [SCOPE]?',
+                    arguments: {
+                        EFFECT: { type: 'string', menu: 'effectMenu', defaultValue: 'distortion' },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
@@ -135,12 +145,24 @@ class Extension {
                     }
                 },
                 {
+                    opcode: 'setEqProperty',
+                    blockType: 'command',
+                    text: 'set equalizer [EQ_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        EQ_PROP: { type: 'string', menu: 'eqPropMenu', defaultValue: 'low' },
+                        VALUE: { type: 'number', defaultValue: 0 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
                     opcode: 'getSfxValue',
                     blockType: 'reporter',
-                    text: 'sfx [EFFECT] [READ_PROP] for [SCOPE]',
+                    text: 'sfx [EFFECT] [READ_PROP] for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
                         EFFECT: { type: 'string', menu: 'effectMenu', defaultValue: 'distortion' },
                         READ_PROP: { type: 'string', menu: 'readPropMenu', defaultValue: 'enabled' },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
                 },
@@ -200,7 +222,8 @@ class Extension {
                     items: [
                         { text: 'distortion', value: 'distortion' },
                         { text: 'echo', value: 'echo' },
-                        { text: 'flange', value: 'flange' }
+                        { text: 'flange', value: 'flange' },
+                        { text: 'equalizer', value: 'eq' }
                     ]
                 },
                 resetEffectMenu: {
@@ -208,7 +231,8 @@ class Extension {
                         { text: 'all', value: 'all' },
                         { text: 'distortion', value: 'distortion' },
                         { text: 'echo', value: 'echo' },
-                        { text: 'flange', value: 'flange' }
+                        { text: 'flange', value: 'flange' },
+                        { text: 'equalizer', value: 'eq' }
                     ]
                 },
                 distortionPropMenu: {
@@ -232,6 +256,14 @@ class Extension {
                         { text: 'mix (0-100)', value: 'mix' }
                     ]
                 },
+                eqPropMenu: {
+                    items: [
+                        { text: 'low (dB)', value: 'low' },
+                        { text: 'mid (dB)', value: 'mid' },
+                        { text: 'high (dB)', value: 'high' },
+                        { text: 'mix (0-100)', value: 'mix' }
+                    ]
+                },
                 readPropMenu: {
                     items: [
                         { text: 'enabled', value: 'enabled' },
@@ -240,6 +272,9 @@ class Extension {
                         { text: 'feedback', value: 'feedback' },
                         { text: 'rate', value: 'rate' },
                         { text: 'depth', value: 'depth' },
+                        { text: 'low', value: 'low' },
+                        { text: 'mid', value: 'mid' },
+                        { text: 'high', value: 'high' },
                         { text: 'mix', value: 'mix' }
                     ]
                 }
@@ -272,7 +307,8 @@ class Extension {
         return {
             distortion: { enabled: false, amount: 50, mix: 100 },
             echo: { enabled: false, delay: 0.25, feedback: 40, mix: 45 },
-            flange: { enabled: false, rate: 1.5, depth: 50, feedback: 40, mix: 50 }
+            flange: { enabled: false, rate: 1.5, depth: 50, feedback: 40, mix: 50 },
+            eq: { enabled: false, low: 0, mid: 0, high: 0, mix: 100 }
         };
     }
 
@@ -305,20 +341,23 @@ class Extension {
         return this.effectStates.get(fxKey);
     }
 
-    _resolveReadState(target, scopeArg) {
-        if (!target) return this._getEffectState('global:__ALL__');
+    _resolveReadState(target, scopeArg, soundArg) {
         const scopePrefix = this._getScopePrefix(target, scopeArg);
-        const allKey = `${scopePrefix}:__ALL__`;
-        if (this.effectStates.has(allKey)) {
-            return this.effectStates.get(allKey);
+        const soundKey = this._normalizeSoundKey(soundArg);
+        const exactKey = `${scopePrefix}:${soundKey}`;
+
+        if (this.effectStates.has(exactKey)) {
+            return this.effectStates.get(exactKey);
         }
-        if (target.sprite && String(scopeArg) !== 'whole sprite') {
-            const spriteAllKey = `sprite:${target.sprite.id}:__ALL__`;
-            if (this.effectStates.has(spriteAllKey)) {
-                return this.effectStates.get(spriteAllKey);
+
+        if (soundKey !== '__ALL__') {
+            const scopeAllKey = `${scopePrefix}:__ALL__`;
+            if (this.effectStates.has(scopeAllKey)) {
+                return this.effectStates.get(scopeAllKey);
             }
         }
-        return this._getEffectState(allKey);
+
+        return this._getEffectState(exactKey);
     }
 
     _makeDistortionCurve(amount) {
@@ -333,6 +372,10 @@ class Extension {
                 : ((3 + k) * x * 20 * deg) / (Math.PI + k * Math.abs(x));
         }
         return curve;
+    }
+
+    _clampDb(val) {
+        return Math.max(-24, Math.min(24, Number(val) || 0));
     }
 
     _syncLiveFx(fxKey) {
@@ -366,6 +409,15 @@ class Extension {
         live.flangeFeedback.gain.setTargetAtTime(f.enabled ? flangeFb : 0, now, 0.015);
         live.flangeWet.gain.setTargetAtTime(f.enabled ? (f.mix / 100) : 0, now, 0.015);
         live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - f.mix / 100) : 1, now, 0.015);
+
+        // Equalizer (3-band)
+        const eq = state.eq;
+        const eqMix = Math.max(0, Math.min(100, Number(eq.mix) || 0)) / 100;
+        live.eqLow.gain.setTargetAtTime(this._clampDb(eq.low), now, 0.015);
+        live.eqMid.gain.setTargetAtTime(this._clampDb(eq.mid), now, 0.015);
+        live.eqHigh.gain.setTargetAtTime(this._clampDb(eq.high), now, 0.015);
+        live.eqWet.gain.setTargetAtTime(eq.enabled ? eqMix : 0, now, 0.015);
+        live.eqDry.gain.setTargetAtTime(eq.enabled ? (1 - eqMix) : 1, now, 0.015);
     }
 
     _buildFxChainForKey(fxKey, audioContext, destinationNode) {
@@ -415,6 +467,7 @@ class Extension {
 
         // 3. Flange stage (parallel dry/wet modulated short delay)
         const flangeIn = audioContext.createGain();
+        const flangeOut = audioContext.createGain();
         const flangeBaseDelay = audioContext.createDelay(0.05);
         flangeBaseDelay.delayTime.value = 0.004;
         const flangeLfo = audioContext.createOscillator();
@@ -426,7 +479,7 @@ class Extension {
 
         echoOut.connect(flangeIn);
         flangeIn.connect(flangeDry);
-        flangeDry.connect(outputNode);
+        flangeDry.connect(flangeOut);
 
         flangeLfo.connect(flangeDepthGain);
         flangeDepthGain.connect(flangeBaseDelay.delayTime);
@@ -434,7 +487,35 @@ class Extension {
         flangeBaseDelay.connect(flangeFeedback);
         flangeFeedback.connect(flangeBaseDelay);
         flangeBaseDelay.connect(flangeWet);
-        flangeWet.connect(outputNode);
+        flangeWet.connect(flangeOut);
+
+        // 4. Equalizer stage (3-band parallel dry/wet)
+        const eqIn = audioContext.createGain();
+        const eqLow = audioContext.createBiquadFilter();
+        eqLow.type = 'lowshelf';
+        eqLow.frequency.value = 250;
+
+        const eqMid = audioContext.createBiquadFilter();
+        eqMid.type = 'peaking';
+        eqMid.frequency.value = 1200;
+        eqMid.Q.value = 1.0;
+
+        const eqHigh = audioContext.createBiquadFilter();
+        eqHigh.type = 'highshelf';
+        eqHigh.frequency.value = 4000;
+
+        const eqWet = audioContext.createGain();
+        const eqDry = audioContext.createGain();
+
+        flangeOut.connect(eqIn);
+        eqIn.connect(eqDry);
+        eqDry.connect(outputNode);
+
+        eqIn.connect(eqLow);
+        eqLow.connect(eqMid);
+        eqMid.connect(eqHigh);
+        eqHigh.connect(eqWet);
+        eqWet.connect(outputNode);
 
         outputNode.connect(destinationNode);
         flangeLfo.start(0);
@@ -453,7 +534,12 @@ class Extension {
             flangeDepthGain,
             flangeFeedback,
             flangeWet,
-            flangeDry
+            flangeDry,
+            eqLow,
+            eqMid,
+            eqHigh,
+            eqWet,
+            eqDry
         };
 
         this.liveFxNodes.set(fxKey, bundle);
@@ -503,7 +589,12 @@ class Extension {
 
     _hasAnyEnabledFx(fxKey) {
         const state = this._getEffectState(fxKey);
-        return Boolean(state.distortion.enabled || state.echo.enabled || state.flange.enabled);
+        return Boolean(
+            state.distortion.enabled ||
+            state.echo.enabled ||
+            state.flange.enabled ||
+            state.eq.enabled
+        );
     }
 
     /* ---------- Blocks ---------- */
@@ -557,6 +648,14 @@ class Extension {
         this._syncLiveFx(fxKey);
     }
 
+    isEffectEnabled(args, util) {
+        const target = (util && util.target) || this.runtime.getEditingTarget() || this.runtime.getTargetForStage();
+        const effectName = String(args.EFFECT);
+        const state = this._resolveReadState(target, args.SCOPE, args.TARGET_SOUND);
+        const eff = state[effectName];
+        return Boolean(eff && eff.enabled);
+    }
+
     resetEffect(args, util) {
         if (!util || !util.target) return;
         const targetEffect = String(args.RESET_EFFECT);
@@ -584,11 +683,15 @@ class Extension {
         this._setEffectProp('flange', String(args.FLANGE_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
     }
 
+    setEqProperty(args, util) {
+        this._setEffectProp('eq', String(args.EQ_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
     getSfxValue(args, util) {
         const target = (util && util.target) || this.runtime.getEditingTarget() || this.runtime.getTargetForStage();
         const effectKey = String(args.EFFECT);
         const propKey = String(args.READ_PROP);
-        const state = this._resolveReadState(target, args.SCOPE);
+        const state = this._resolveReadState(target, args.SCOPE, args.TARGET_SOUND);
         const eff = state[effectKey];
         if (!eff) return 0;
 
@@ -807,7 +910,7 @@ window.tempExt = {
     l10n: {
         en: {
             'polyphonicSounds.name': 'Polyphonic & Clone Sounds',
-            'polyphonicSounds.description': 'Play overlapping sounds with volume, pitch, pan, loop controls, per-sound or all-sound SFX chains, and live modifiers.'
+            'polyphonicSounds.description': 'Play overlapping sounds with volume, pitch, pan, loop controls, per-sound or all-sound SFX chains (distortion, echo, flange, EQ), and live modifiers.'
         }
     }
 };
