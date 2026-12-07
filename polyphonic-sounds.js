@@ -3,7 +3,7 @@ class Extension {
         this.runtime = runtime;
         this.activeSounds = new Map();   // target.id -> Set of { source, gain, panner, finish, soundName }
         this.bufferCache = new Map();    // assetId -> Promise<AudioBuffer>
-        this.effectStates = new Map();   // fxKey -> { distortion, echo, flange, pitchShift, eq }
+        this.effectStates = new Map();   // fxKey -> { distortion, echo, flange, pitchShift, eq, reverb, tremolo }
         this.liveFxNodes = new Map();    // fxKey -> built Web Audio node references
 
         if (runtime && runtime.on) {
@@ -75,7 +75,7 @@ class Extension {
                 },
                 {
                     blockType: 'label',
-                    text: 'SFX Control (Distortion / Echo / Flange / Pitch Shift / EQ)'
+                    text: 'SFX Control (Distortion / Echo / Flange / Pitch Shift / EQ / Reverb / Tremolo)'
                 },
                 {
                     opcode: 'setEffectEnabled',
@@ -129,7 +129,7 @@ class Extension {
                     text: 'set echo [ECHO_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
                         ECHO_PROP: { type: 'string', menu: 'echoPropMenu', defaultValue: 'delay' },
-                        VALUE: { type: 'number', defaultValue: 0.25 },
+                        VALUE: { type: 'number', defaultValue: 1 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
@@ -140,7 +140,7 @@ class Extension {
                     text: 'set flange [FLANGE_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
                         FLANGE_PROP: { type: 'string', menu: 'flangePropMenu', defaultValue: 'rate' },
-                        VALUE: { type: 'number', defaultValue: 1.5 },
+                        VALUE: { type: 'number', defaultValue: 5 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
@@ -161,8 +161,30 @@ class Extension {
                     blockType: 'command',
                     text: 'set equalizer [EQ_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
-                        EQ_PROP: { type: 'string', menu: 'eqPropMenu', defaultValue: 'low' },
+                        EQ_PROP: { type: 'string', menu: 'eqPropMenu', defaultValue: 'lowGain' },
                         VALUE: { type: 'number', defaultValue: 0 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setReverbProperty',
+                    blockType: 'command',
+                    text: 'set reverb [REVERB_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        REVERB_PROP: { type: 'string', menu: 'reverbPropMenu', defaultValue: 'decayTime' },
+                        VALUE: { type: 'number', defaultValue: 1.5 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setTremoloProperty',
+                    blockType: 'command',
+                    text: 'set tremolo [TREMOLO_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        TREMOLO_PROP: { type: 'string', menu: 'tremoloPropMenu', defaultValue: 'frequency' },
+                        VALUE: { type: 'number', defaultValue: 5 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
@@ -237,7 +259,9 @@ class Extension {
                         { text: 'echo', value: 'echo' },
                         { text: 'flange', value: 'flange' },
                         { text: 'pitch shift', value: 'pitchShift' },
-                        { text: 'equalizer', value: 'eq' }
+                        { text: 'equalizer', value: 'eq' },
+                        { text: 'reverb', value: 'reverb' },
+                        { text: 'tremolo', value: 'tremolo' }
                     ]
                 },
                 effectMenu: {
@@ -246,7 +270,9 @@ class Extension {
                         { text: 'echo', value: 'echo' },
                         { text: 'flange', value: 'flange' },
                         { text: 'pitch shift', value: 'pitchShift' },
-                        { text: 'equalizer', value: 'eq' }
+                        { text: 'equalizer', value: 'eq' },
+                        { text: 'reverb', value: 'reverb' },
+                        { text: 'tremolo', value: 'tremolo' }
                     ]
                 },
                 resetEffectMenu: {
@@ -256,7 +282,9 @@ class Extension {
                         { text: 'echo', value: 'echo' },
                         { text: 'flange', value: 'flange' },
                         { text: 'pitch shift', value: 'pitchShift' },
-                        { text: 'equalizer', value: 'eq' }
+                        { text: 'equalizer', value: 'eq' },
+                        { text: 'reverb', value: 'reverb' },
+                        { text: 'tremolo', value: 'tremolo' }
                     ]
                 },
                 distortionPropMenu: {
@@ -267,17 +295,17 @@ class Extension {
                 },
                 echoPropMenu: {
                     items: [
-                        { text: 'delay (sec)', value: 'delay' },
-                        { text: 'feedback (0-90%)', value: 'feedback' },
-                        { text: 'mix (0-100)', value: 'mix' }
+                        { text: 'delay (0.01-5)', value: 'delay' },
+                        { text: 'dryLevel (-80-10)', value: 'dryLevel' },
+                        { text: 'feedback (0-1)', value: 'feedback' },
+                        { text: 'wetLevel (-80-10)', value: 'wetLevel' }
                     ]
                 },
                 flangePropMenu: {
                     items: [
-                        { text: 'rate (Hz)', value: 'rate' },
-                        { text: 'depth (0-100)', value: 'depth' },
-                        { text: 'feedback (0-90%)', value: 'feedback' },
-                        { text: 'mix (0-100)', value: 'mix' }
+                        { text: 'depth (0.01-1)', value: 'depth' },
+                        { text: 'mix (0-1)', value: 'mix' },
+                        { text: 'rate (0-20)', value: 'rate' }
                     ]
                 },
                 pitchShiftPropMenu: {
@@ -288,10 +316,25 @@ class Extension {
                 },
                 eqPropMenu: {
                     items: [
-                        { text: 'low (dB)', value: 'low' },
-                        { text: 'mid (dB)', value: 'mid' },
-                        { text: 'high (dB)', value: 'high' },
-                        { text: 'mix (0-100)', value: 'mix' }
+                        { text: 'lowGain (-80-10)', value: 'lowGain' },
+                        { text: 'midGain (-80-10)', value: 'midGain' },
+                        { text: 'highGain (-80-10)', value: 'highGain' }
+                    ]
+                },
+                reverbPropMenu: {
+                    items: [
+                        { text: 'decayTime (0.1-20)', value: 'decayTime' },
+                        { text: 'density (0-1)', value: 'density' },
+                        { text: 'diffusion (0-1)', value: 'diffusion' },
+                        { text: 'dryLevel (-80-10)', value: 'dryLevel' },
+                        { text: 'wetLevel (-80-10)', value: 'wetLevel' }
+                    ]
+                },
+                tremoloPropMenu: {
+                    items: [
+                        { text: 'depth (0-1)', value: 'depth' },
+                        { text: 'duty (0-1)', value: 'duty' },
+                        { text: 'frequency (0.1-20)', value: 'frequency' }
                     ]
                 },
                 readPropMenu: {
@@ -299,13 +342,20 @@ class Extension {
                         { text: 'enabled', value: 'enabled' },
                         { text: 'level', value: 'level' },
                         { text: 'delay', value: 'delay' },
+                        { text: 'dryLevel', value: 'dryLevel' },
                         { text: 'feedback', value: 'feedback' },
-                        { text: 'rate', value: 'rate' },
+                        { text: 'wetLevel', value: 'wetLevel' },
                         { text: 'depth', value: 'depth' },
+                        { text: 'rate', value: 'rate' },
                         { text: 'octave', value: 'octave' },
-                        { text: 'low', value: 'low' },
-                        { text: 'mid', value: 'mid' },
-                        { text: 'high', value: 'high' },
+                        { text: 'lowGain', value: 'lowGain' },
+                        { text: 'midGain', value: 'midGain' },
+                        { text: 'highGain', value: 'highGain' },
+                        { text: 'decayTime', value: 'decayTime' },
+                        { text: 'density', value: 'density' },
+                        { text: 'diffusion', value: 'diffusion' },
+                        { text: 'duty', value: 'duty' },
+                        { text: 'frequency', value: 'frequency' },
                         { text: 'mix', value: 'mix' }
                     ]
                 }
@@ -337,10 +387,12 @@ class Extension {
     _createDefaultEffects() {
         return {
             distortion: { enabled: false, level: 0.5, mix: 100 },
-            echo: { enabled: false, delay: 0.25, feedback: 40, mix: 45 },
-            flange: { enabled: false, rate: 1.5, depth: 50, feedback: 40, mix: 50 },
+            echo: { enabled: false, delay: 1, dryLevel: 0, feedback: 0.5, wetLevel: 0 },
+            flange: { enabled: false, depth: 0.45, mix: 0.85, rate: 5 },
             pitchShift: { enabled: false, octave: 1, mix: 100 },
-            eq: { enabled: false, low: 0, mid: 0, high: 0, mix: 100 }
+            eq: { enabled: false, lowGain: 0, midGain: 0, highGain: 0 },
+            reverb: { enabled: false, decayTime: 1.5, density: 1, diffusion: 1, dryLevel: -6, wetLevel: 0 },
+            tremolo: { enabled: false, depth: 1, duty: 0.5, frequency: 5 }
         };
     }
 
@@ -444,8 +496,74 @@ class Extension {
         return curve;
     }
 
-    _clampDb(val) {
-        return Math.max(-24, Math.min(24, Number(val) || 0));
+    // Roblox TremoloSoundEffect: Depth (0..1), Duty (0..1), Frequency (0.1..20 Hz)
+    _makeTremoloWaveCurve(length, depth, duty) {
+        const d = Math.max(0, Math.min(1, Number.isNaN(Number(depth)) ? 1 : Number(depth)));
+        const activeRatio = Math.max(0.01, Math.min(0.99, Number.isNaN(Number(duty)) ? 0.5 : Number(duty)));
+        const minGain = 1 - d;
+        const curve = new Float32Array(length);
+
+        for (let i = 0; i < length; i++) {
+            const phase = i / length;
+            let osc;
+            if (phase < activeRatio) {
+                const t = phase / activeRatio;
+                osc = 0.5 * (1 - Math.cos(Math.PI * t));
+            } else {
+                const t = (phase - activeRatio) / (1 - activeRatio);
+                osc = 0.5 * (1 + Math.cos(Math.PI * t));
+            }
+            curve[i] = minGain + (1 - minGain) * osc;
+        }
+        return curve;
+    }
+
+    // Roblox ReverbSoundEffect impulse: DecayTime (0.1..20s), Density (0..1), Diffusion (0..1)
+    _makeReverbImpulse(audioContext, decayTime, density, diffusion) {
+        const decay = Math.max(0.1, Math.min(20, Number.isNaN(Number(decayTime)) ? 1.5 : Number(decayTime)));
+        const dens = Math.max(0, Math.min(1, Number.isNaN(Number(density)) ? 1 : Number(density)));
+        const diff = Math.max(0, Math.min(1, Number.isNaN(Number(diffusion)) ? 1 : Number(diffusion)));
+
+        const sampleRate = audioContext.sampleRate || 44100;
+        const length = Math.max(1, Math.floor(sampleRate * Math.min(decay, 12)));
+        const impulse = audioContext.createBuffer(2, length, sampleRate);
+
+        // Lower diffusion = sparser, more discrete early reflections; higher = smoother dense tail
+        const stepInterval = Math.max(1, Math.floor((1 - diff * 0.92) * 180) + 1);
+        const keepProbability = 0.15 + dens * 0.85;
+
+        // Deterministic PRNG per impulse so parameter updates stay smooth without harsh pops
+        let seed = Math.floor(decay * 1000 + dens * 997 + diff * 499) || 1;
+        const nextRand = () => {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            return (seed / 4294967296) * 2 - 1;
+        };
+
+        for (let ch = 0; ch < 2; ch++) {
+            const data = impulse.getChannelData(ch);
+            for (let i = 0; i < length; i += stepInterval) {
+                if (Math.abs(nextRand()) <= keepProbability) {
+                    const progress = i / length;
+                    const env = Math.pow(1 - progress, 1.5 + (1 - diff) * 1.5) * Math.exp(-progress * 3.2);
+                    const val = nextRand() * env;
+                    for (let k = 0; k < stepInterval && (i + k) < length; k++) {
+                        data[i + k] = diff > 0.5 ? val * (1 - (k / stepInterval) * 0.35) : (k === 0 ? val : 0);
+                    }
+                }
+            }
+        }
+        return impulse;
+    }
+
+    _clampRobloxDb(val) {
+        const num = Number(val);
+        if (Number.isNaN(num)) return 0;
+        return Math.max(-80, Math.min(10, num));
+    }
+
+    _dbToGain(db) {
+        if (db <= -80) return 0;
+        return Math.pow(10, db / 20);
     }
 
     _syncLiveFx(fxKey) {
@@ -455,7 +573,7 @@ class Extension {
         const ctx = live.audioContext;
         const now = ctx.currentTime;
 
-        // Distortion
+        // Distortion (Roblox Level 0..1)
         const d = state.distortion;
         const distLevel = Math.max(0, Math.min(1, Number(d.level) || 0));
         live.distortionShaper.curve = this._makeDistortionCurve(distLevel);
@@ -463,24 +581,27 @@ class Extension {
         live.distortionWet.gain.setTargetAtTime(distActive ? (d.mix / 100) : 0, now, 0.015);
         live.distortionDry.gain.setTargetAtTime(distActive ? (1 - d.mix / 100) : 1, now, 0.015);
 
-        // Echo
+        // Echo (Roblox Delay 0.01..5s, Feedback 0..1, DryLevel/WetLevel -80..10 dB)
         const e = state.echo;
-        const clampedDelay = Math.max(0.01, Math.min(2.0, Number(e.delay) || 0.25));
-        const clampedEchoFb = Math.max(0, Math.min(0.9, (Number(e.feedback) || 0) / 100));
+        const clampedDelay = Math.max(0.01, Math.min(5.0, Number(e.delay) || 1));
+        const clampedEchoFb = Math.max(0, Math.min(1.0, Number(e.feedback) || 0));
+        const dryGain = this._dbToGain(this._clampRobloxDb(e.dryLevel));
+        const wetGain = this._dbToGain(this._clampRobloxDb(e.wetLevel));
         live.echoDelay.delayTime.setTargetAtTime(clampedDelay, now, 0.015);
         live.echoFeedback.gain.setTargetAtTime(e.enabled ? clampedEchoFb : 0, now, 0.015);
-        live.echoWet.gain.setTargetAtTime(e.enabled ? (e.mix / 100) : 0, now, 0.015);
+        live.echoWet.gain.setTargetAtTime(e.enabled ? wetGain : 0, now, 0.015);
+        live.echoDry.gain.setTargetAtTime(e.enabled ? dryGain : 1, now, 0.015);
 
-        // Flange
+        // Flange (Roblox Depth 0.01..1, Mix 0..1, Rate 0..20 Hz)
         const f = state.flange;
-        const rate = Math.max(0.05, Math.min(20, Number(f.rate) || 1.5));
-        const depthSec = (Math.max(0, Math.min(100, Number(f.depth) || 0)) / 100) * 0.008;
-        const flangeFb = Math.max(0, Math.min(0.9, (Number(f.feedback) || 0) / 100));
+        const rate = Math.max(0, Math.min(20, Number(f.rate) || 0));
+        const depth = Math.max(0.01, Math.min(1, Number(f.depth) || 0.45));
+        const mix = Math.max(0, Math.min(1, Number(f.mix) || 0));
+        const depthSec = depth * 0.04;
         live.flangeLfo.frequency.setTargetAtTime(rate, now, 0.015);
         live.flangeDepthGain.gain.setTargetAtTime(f.enabled ? depthSec : 0, now, 0.015);
-        live.flangeFeedback.gain.setTargetAtTime(f.enabled ? flangeFb : 0, now, 0.015);
-        live.flangeWet.gain.setTargetAtTime(f.enabled ? (f.mix / 100) : 0, now, 0.015);
-        live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - f.mix / 100) : 1, now, 0.015);
+        live.flangeWet.gain.setTargetAtTime(f.enabled ? mix : 0, now, 0.015);
+        live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - mix * 0.5) : 1, now, 0.015);
 
         // Pitch Shift (Roblox PitchShiftSoundEffect.Octave multiplier: 1 = normal, 2 = +1 octave, 0.5 = -1 octave)
         const ps = state.pitchShift;
@@ -502,14 +623,47 @@ class Extension {
         live.pitchWet.gain.setTargetAtTime(activePsMix, now, 0.015);
         live.pitchDry.gain.setTargetAtTime(1 - activePsMix, now, 0.015);
 
-        // Equalizer (3-band)
+        // Equalizer (Roblox LowGain / MidGain / HighGain in [-80..10] dB)
         const eq = state.eq;
-        const eqMix = Math.max(0, Math.min(100, Number(eq.mix) || 0)) / 100;
-        live.eqLow.gain.setTargetAtTime(this._clampDb(eq.low), now, 0.015);
-        live.eqMid.gain.setTargetAtTime(this._clampDb(eq.mid), now, 0.015);
-        live.eqHigh.gain.setTargetAtTime(this._clampDb(eq.high), now, 0.015);
-        live.eqWet.gain.setTargetAtTime(eq.enabled ? eqMix : 0, now, 0.015);
-        live.eqDry.gain.setTargetAtTime(eq.enabled ? (1 - eqMix) : 1, now, 0.015);
+        live.eqLow.gain.setTargetAtTime(eq.enabled ? this._clampRobloxDb(eq.lowGain) : 0, now, 0.015);
+        live.eqMid.gain.setTargetAtTime(eq.enabled ? this._clampRobloxDb(eq.midGain) : 0, now, 0.015);
+        live.eqHigh.gain.setTargetAtTime(eq.enabled ? this._clampRobloxDb(eq.highGain) : 0, now, 0.015);
+
+        // Reverb (Roblox DecayTime 0.1..20, Density 0..1, Diffusion 0..1, DryLevel/WetLevel -80..10 dB)
+        const rev = state.reverb;
+        const revDecay = Math.max(0.1, Math.min(20, Number.isNaN(Number(rev.decayTime)) ? 1.5 : Number(rev.decayTime)));
+        const revDensity = Math.max(0, Math.min(1, Number.isNaN(Number(rev.density)) ? 1 : Number(rev.density)));
+        const revDiffusion = Math.max(0, Math.min(1, Number.isNaN(Number(rev.diffusion)) ? 1 : Number(rev.diffusion)));
+        const revDryGain = this._dbToGain(this._clampRobloxDb(rev.dryLevel));
+        const revWetGain = this._dbToGain(this._clampRobloxDb(rev.wetLevel));
+
+        const impulseSig = `${revDecay}|${revDensity}|${revDiffusion}`;
+        if (live.reverbSignature !== impulseSig) {
+            live.reverbConvolver.buffer = this._makeReverbImpulse(ctx, revDecay, revDensity, revDiffusion);
+            live.reverbSignature = impulseSig;
+        }
+        live.reverbDry.gain.setTargetAtTime(rev.enabled ? revDryGain : 1, now, 0.015);
+        live.reverbWet.gain.setTargetAtTime(rev.enabled ? revWetGain : 0, now, 0.015);
+
+        // Tremolo (Roblox Depth 0..1, Duty 0..1, Frequency 0.1..20 Hz)
+        const tr = state.tremolo;
+        const trDepth = Math.max(0, Math.min(1, Number.isNaN(Number(tr.depth)) ? 1 : Number(tr.depth)));
+        const trDuty = Math.max(0, Math.min(1, Number.isNaN(Number(tr.duty)) ? 0.5 : Number(tr.duty)));
+        const trFreq = Math.max(0.1, Math.min(20, Number.isNaN(Number(tr.frequency)) ? 5 : Number(tr.frequency)));
+
+        const tremSig = `${trDepth}|${trDuty}`;
+        if (live.tremoloSignature !== tremSig) {
+            live.tremoloShaper.curve = this._makeTremoloWaveCurve(2048, trDepth, trDuty);
+            live.tremoloSignature = tremSig;
+        }
+        live.tremoloLfo.frequency.setTargetAtTime(trFreq, now, 0.015);
+        if (tr.enabled && trDepth > 0) {
+            live.tremoloBypassGain.gain.setTargetAtTime(0, now, 0.015);
+            live.tremoloModGain.gain.setTargetAtTime(1, now, 0.015);
+        } else {
+            live.tremoloBypassGain.gain.setTargetAtTime(1, now, 0.015);
+            live.tremoloModGain.gain.setTargetAtTime(0, now, 0.015);
+        }
     }
 
     _buildFxChainForKey(fxKey, audioContext, destinationNode) {
@@ -541,15 +695,17 @@ class Extension {
         distortionShaper.connect(distortionWet);
         distortionWet.connect(distOut);
 
-        // 2. Echo stage (series dry + feedback delay wet)
+        // 2. Echo stage (Roblox DryLevel + Feedback + WetLevel)
         const echoIn = audioContext.createGain();
         const echoOut = audioContext.createGain();
-        const echoDelay = audioContext.createDelay(2.5);
+        const echoDry = audioContext.createGain();
+        const echoDelay = audioContext.createDelay(5.5);
         const echoFeedback = audioContext.createGain();
         const echoWet = audioContext.createGain();
 
         distOut.connect(echoIn);
-        echoIn.connect(echoOut);
+        echoIn.connect(echoDry);
+        echoDry.connect(echoOut);
 
         echoIn.connect(echoDelay);
         echoDelay.connect(echoFeedback);
@@ -557,15 +713,14 @@ class Extension {
         echoDelay.connect(echoWet);
         echoWet.connect(echoOut);
 
-        // 3. Flange stage (parallel dry/wet modulated short delay)
+        // 3. Flange stage (Roblox Depth, Mix, Rate)
         const flangeIn = audioContext.createGain();
         const flangeOut = audioContext.createGain();
-        const flangeBaseDelay = audioContext.createDelay(0.05);
-        flangeBaseDelay.delayTime.value = 0.004;
+        const flangeBaseDelay = audioContext.createDelay(0.1);
+        flangeBaseDelay.delayTime.value = 0.002;
         const flangeLfo = audioContext.createOscillator();
         flangeLfo.type = 'sine';
         const flangeDepthGain = audioContext.createGain();
-        const flangeFeedback = audioContext.createGain();
         const flangeWet = audioContext.createGain();
         const flangeDry = audioContext.createGain();
 
@@ -576,8 +731,6 @@ class Extension {
         flangeLfo.connect(flangeDepthGain);
         flangeDepthGain.connect(flangeBaseDelay.delayTime);
         flangeIn.connect(flangeBaseDelay);
-        flangeBaseDelay.connect(flangeFeedback);
-        flangeFeedback.connect(flangeBaseDelay);
         flangeBaseDelay.connect(flangeWet);
         flangeWet.connect(flangeOut);
 
@@ -629,37 +782,59 @@ class Extension {
 
         pitchWet.connect(pitchOut);
 
-        // 5. Equalizer stage (3-band parallel dry/wet)
-        const eqIn = audioContext.createGain();
+        // 5. Equalizer stage (Roblox LowGain <=400Hz, MidGain 400-4000Hz, HighGain >=4000Hz)
         const eqLow = audioContext.createBiquadFilter();
         eqLow.type = 'lowshelf';
-        eqLow.frequency.value = 250;
+        eqLow.frequency.value = 400;
 
         const eqMid = audioContext.createBiquadFilter();
         eqMid.type = 'peaking';
-        eqMid.frequency.value = 1200;
-        eqMid.Q.value = 1.0;
+        eqMid.frequency.value = 1265;
+        eqMid.Q.value = 0.7;
 
         const eqHigh = audioContext.createBiquadFilter();
         eqHigh.type = 'highshelf';
         eqHigh.frequency.value = 4000;
 
-        const eqWet = audioContext.createGain();
-        const eqDry = audioContext.createGain();
-
-        pitchOut.connect(eqIn);
-        eqIn.connect(eqDry);
-        eqDry.connect(outputNode);
-
-        eqIn.connect(eqLow);
+        pitchOut.connect(eqLow);
         eqLow.connect(eqMid);
         eqMid.connect(eqHigh);
-        eqHigh.connect(eqWet);
-        eqWet.connect(outputNode);
+
+        // 6. Reverb stage (Roblox DecayTime, Density, Diffusion, DryLevel, WetLevel)
+        const reverbIn = audioContext.createGain();
+        const reverbOut = audioContext.createGain();
+        const reverbDry = audioContext.createGain();
+        const reverbConvolver = audioContext.createConvolver();
+        const reverbWet = audioContext.createGain();
+
+        eqHigh.connect(reverbIn);
+        reverbIn.connect(reverbDry);
+        reverbDry.connect(reverbOut);
+
+        reverbIn.connect(reverbConvolver);
+        reverbConvolver.connect(reverbWet);
+        reverbWet.connect(reverbOut);
+
+        // 7. Tremolo stage (Roblox Depth, Duty, Frequency)
+        const tremoloBypassGain = audioContext.createGain();
+        const tremoloModGain = audioContext.createGain();
+        const tremoloLfo = audioContext.createOscillator();
+        tremoloLfo.type = 'sine';
+        const tremoloShaper = audioContext.createWaveShaper();
+
+        reverbOut.connect(tremoloBypassGain);
+        tremoloBypassGain.connect(outputNode);
+
+        reverbOut.connect(tremoloModGain);
+        tremoloModGain.connect(outputNode);
+
+        tremoloLfo.connect(tremoloShaper);
+        tremoloShaper.connect(tremoloModGain.gain);
 
         outputNode.connect(destinationNode);
         flangeLfo.start(0);
         pitchPhasor.start(0);
+        tremoloLfo.start(0);
 
         const bundle = {
             audioContext,
@@ -671,9 +846,9 @@ class Extension {
             echoDelay,
             echoFeedback,
             echoWet,
+            echoDry,
             flangeLfo,
             flangeDepthGain,
-            flangeFeedback,
             flangeWet,
             flangeDry,
             pitchPhasor,
@@ -690,8 +865,17 @@ class Extension {
             eqLow,
             eqMid,
             eqHigh,
-            eqWet,
-            eqDry
+            reverbIn,
+            reverbOut,
+            reverbDry,
+            reverbConvolver,
+            reverbWet,
+            reverbSignature: '',
+            tremoloBypassGain,
+            tremoloModGain,
+            tremoloLfo,
+            tremoloShaper,
+            tremoloSignature: ''
         };
 
         this.liveFxNodes.set(fxKey, bundle);
@@ -704,6 +888,7 @@ class Extension {
         if (!bundle) return;
         try { bundle.flangeLfo.stop(); } catch (e) { /* already stopped */ }
         try { bundle.pitchPhasor.stop(); } catch (e) { /* already stopped */ }
+        try { bundle.tremoloLfo.stop(); } catch (e) { /* already stopped */ }
         Object.values(bundle).forEach((node) => {
             if (node && typeof node.disconnect === 'function') {
                 try { node.disconnect(); } catch (e) { /* ignore */ }
@@ -747,7 +932,9 @@ class Extension {
             state.echo.enabled ||
             state.flange.enabled ||
             state.pitchShift.enabled ||
-            state.eq.enabled
+            state.eq.enabled ||
+            state.reverb.enabled ||
+            state.tremolo.enabled
         );
     }
 
@@ -855,6 +1042,14 @@ class Extension {
 
     setEqProperty(args, util) {
         this._setEffectProp('eq', String(args.EQ_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
+    setReverbProperty(args, util) {
+        this._setEffectProp('reverb', String(args.REVERB_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
+    setTremoloProperty(args, util) {
+        this._setEffectProp('tremolo', String(args.TREMOLO_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
     }
 
     getSfxValue(args, util) {
@@ -1080,7 +1275,7 @@ window.tempExt = {
     l10n: {
         en: {
             'polyphonicSounds.name': 'Polyphonic & Clone Sounds',
-            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift/distortion level, pan, loop controls, per-sound or all-sound SFX chains, and live modifiers.'
+            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift/distortion/echo/flange/EQ/reverb/tremolo, pan, loop controls, per-sound or all-sound SFX chains, and live modifiers.'
         }
     }
 };
