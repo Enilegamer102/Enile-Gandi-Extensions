@@ -117,8 +117,8 @@ class Extension {
                     blockType: 'command',
                     text: 'set distortion [DIST_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
-                        DIST_PROP: { type: 'string', menu: 'distortionPropMenu', defaultValue: 'amount' },
-                        VALUE: { type: 'number', defaultValue: 50 },
+                        DIST_PROP: { type: 'string', menu: 'distortionPropMenu', defaultValue: 'level' },
+                        VALUE: { type: 'number', defaultValue: 0.5 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
@@ -261,7 +261,7 @@ class Extension {
                 },
                 distortionPropMenu: {
                     items: [
-                        { text: 'amount (0-100)', value: 'amount' },
+                        { text: 'level (0-1)', value: 'level' },
                         { text: 'mix (0-100)', value: 'mix' }
                     ]
                 },
@@ -297,7 +297,7 @@ class Extension {
                 readPropMenu: {
                     items: [
                         { text: 'enabled', value: 'enabled' },
-                        { text: 'amount', value: 'amount' },
+                        { text: 'level', value: 'level' },
                         { text: 'delay', value: 'delay' },
                         { text: 'feedback', value: 'feedback' },
                         { text: 'rate', value: 'rate' },
@@ -336,7 +336,7 @@ class Extension {
 
     _createDefaultEffects() {
         return {
-            distortion: { enabled: false, amount: 50, mix: 100 },
+            distortion: { enabled: false, level: 0.5, mix: 100 },
             echo: { enabled: false, delay: 0.25, feedback: 40, mix: 45 },
             flange: { enabled: false, rate: 1.5, depth: 50, feedback: 40, mix: 50 },
             pitchShift: { enabled: false, octave: 1, mix: 100 },
@@ -403,16 +403,25 @@ class Extension {
         return this._getEffectState(exactKey);
     }
 
-    _makeDistortionCurve(amount) {
-        const k = Math.max(0, Math.min(100, Number(amount) || 0)) * 4;
+    // Roblox DistortionSoundEffect-style curve: Level in [0..1], 0 = clean/no distortion, higher = fuzz/clip overdrive
+    _makeDistortionCurve(level) {
+        const clamped = Math.max(0, Math.min(1, Number(level) || 0));
         const samples = 44100;
         const curve = new Float32Array(samples);
-        const deg = Math.PI / 180;
+        if (clamped <= 0) {
+            for (let i = 0; i < samples; ++i) {
+                curve[i] = (i * 2) / samples - 1;
+            }
+            return curve;
+        }
+
+        const drive = 1 + Math.pow(clamped, 1.55) * 48;
+        const fuzzAmt = Math.pow(clamped, 1.3) * 0.14;
         for (let i = 0; i < samples; ++i) {
             const x = (i * 2) / samples - 1;
-            curve[i] = k === 0
-                ? x
-                : ((3 + k) * x * 20 * deg) / (Math.PI + k * Math.abs(x));
+            const driven = Math.tanh(x * drive) / Math.tanh(drive);
+            const fuzz = fuzzAmt * Math.sin(x * 95) * Math.min(1, Math.abs(x) * 2.5);
+            curve[i] = Math.max(-1, Math.min(1, driven + fuzz));
         }
         return curve;
     }
@@ -448,9 +457,11 @@ class Extension {
 
         // Distortion
         const d = state.distortion;
-        live.distortionShaper.curve = this._makeDistortionCurve(d.amount);
-        live.distortionWet.gain.setTargetAtTime(d.enabled ? (d.mix / 100) : 0, now, 0.015);
-        live.distortionDry.gain.setTargetAtTime(d.enabled ? (1 - d.mix / 100) : 1, now, 0.015);
+        const distLevel = Math.max(0, Math.min(1, Number(d.level) || 0));
+        live.distortionShaper.curve = this._makeDistortionCurve(distLevel);
+        const distActive = d.enabled && distLevel > 0;
+        live.distortionWet.gain.setTargetAtTime(distActive ? (d.mix / 100) : 0, now, 0.015);
+        live.distortionDry.gain.setTargetAtTime(distActive ? (1 - d.mix / 100) : 1, now, 0.015);
 
         // Echo
         const e = state.echo;
@@ -1069,7 +1080,7 @@ window.tempExt = {
     l10n: {
         en: {
             'polyphonicSounds.name': 'Polyphonic & Clone Sounds',
-            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift, pan, loop controls, per-sound or all-sound SFX chains, and live modifiers.'
+            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift/distortion level, pan, loop controls, per-sound or all-sound SFX chains, and live modifiers.'
         }
     }
 };
