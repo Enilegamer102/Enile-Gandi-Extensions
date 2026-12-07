@@ -461,20 +461,21 @@ class Extension {
         return curve;
     }
 
-    _makeSawtoothCurve(length) {
+    _makeRampCurve(length, invert) {
         const curve = new Float32Array(length);
         for (let i = 0; i < length; i++) {
-            const norm = i / length;
-            curve[i] = ((norm * 2) % 2) - 1;
+            const t = i / (length - 1);
+            const val = invert ? (1 - t) : t;
+            curve[i] = val * 2 - 1;
         }
         return curve;
     }
 
-    _makePitchShiftWindowCurve(length, phaseOffset) {
+    _makeCrossfadeWindowCurve(length, phaseOffset) {
         const curve = new Float32Array(length);
         for (let i = 0; i < length; i++) {
             const phase = ((i / length) + phaseOffset) % 1;
-            curve[i] = 0.5 * (1 - Math.cos(2 * Math.PI * phase));
+            curve[i] = Math.sin(Math.PI * phase);
         }
         return curve;
     }
@@ -573,32 +574,33 @@ class Extension {
         live.echoWet.gain.setTargetAtTime(e.enabled ? wetGain : 0, now, 0.015);
         live.echoDry.gain.setTargetAtTime(e.enabled ? dryGain : 1, now, 0.015);
 
-        // Flange (Roblox Depth 0.01..1, Mix 0..1, Rate 0..20 Hz)
+        // Flange (Roblox Depth 0.01..1, Mix 0..1, Rate 0..20 Hz — tight comb-filter sweep)
         const f = state.flange;
         const rate = Math.max(0, Math.min(20, Number(f.rate) || 0));
         const depth = Math.max(0.01, Math.min(1, Number(f.depth) || 0.45));
         const mix = Math.max(0, Math.min(1, Number(f.mix) || 0));
-        const depthSec = depth * 0.04;
+        const sweepRangeSec = depth * 0.0032; // up to 3.2ms sweep above 1.2ms base delay
         live.flangeLfo.frequency.setTargetAtTime(rate, now, 0.015);
-        live.flangeDepthGain.gain.setTargetAtTime(f.enabled ? depthSec : 0, now, 0.015);
-        live.flangeWet.gain.setTargetAtTime(f.enabled ? mix : 0, now, 0.015);
-        live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - mix * 0.5) : 1, now, 0.015);
+        live.flangeDepthGain.gain.setTargetAtTime(f.enabled ? sweepRangeSec : 0, now, 0.015);
+        live.flangeFeedback.gain.setTargetAtTime(f.enabled ? (-0.28 * depth) : 0, now, 0.015);
+        live.flangeWet.gain.setTargetAtTime(f.enabled ? (mix * 0.75) : 0, now, 0.015);
+        live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - mix * 0.25) : 1, now, 0.015);
 
-        // Pitch Shift (Roblox PitchShiftSoundEffect.Octave multiplier: 1 = normal, 2 = +1 octave, 0.5 = -1 octave)
+        // Pitch Shift (Roblox PitchShiftSoundEffect.Octave: 1 = normal, 2 = +1 octave, 0.5 = -1 octave)
         const ps = state.pitchShift;
         const rawOctave = Number(ps.octave);
         const ratio = Math.max(0.25, Math.min(4, Number.isNaN(rawOctave) ? 1 : rawOctave));
-        const grainSizeSec = 0.05;
-        const phasorFreq = (1 - ratio) / grainSizeSec;
-        const sawScale = (1 - ratio) * grainSizeSec;
-        live.pitchPhasor.frequency.setTargetAtTime(Math.abs(phasorFreq) || 0.0001, now, 0.015);
-        live.pitchSawGain.gain.setTargetAtTime(
-            phasorFreq >= 0 ? Math.abs(sawScale) : -Math.abs(sawScale),
-            now,
-            0.015
-        );
-        live.pitchDelayA.delayTime.setTargetAtTime(grainSizeSec * 0.5, now, 0.015);
-        live.pitchDelayB.delayTime.setTargetAtTime(grainSizeSec * 0.5, now, 0.015);
+        const grainDurationSec = 0.035;
+        const centerDelaySec = 0.02;
+        const swingSec = ((1 - ratio) * grainDurationSec) * 0.5;
+        const cycleRate = Math.max(0.001, Math.abs(1 - ratio) / grainDurationSec);
+
+        live.pitchCycleOsc.frequency.setTargetAtTime(cycleRate, now, 0.015);
+        live.pitchCenterDelayA.delayTime.setTargetAtTime(centerDelaySec, now, 0.015);
+        live.pitchCenterDelayB.delayTime.setTargetAtTime(centerDelaySec, now, 0.015);
+        live.pitchSwingGainA.gain.setTargetAtTime(ratio >= 1 ? -Math.abs(swingSec) : Math.abs(swingSec), now, 0.015);
+        live.pitchSwingGainB.gain.setTargetAtTime(ratio >= 1 ? -Math.abs(swingSec) : Math.abs(swingSec), now, 0.015);
+
         const psMix = Math.max(0, Math.min(100, Number(ps.mix) || 0)) / 100;
         const activePsMix = (ps.enabled && Math.abs(ratio - 1) > 0.0001) ? psMix : 0;
         live.pitchWet.gain.setTargetAtTime(activePsMix, now, 0.015);
@@ -694,14 +696,15 @@ class Extension {
         echoDelay.connect(echoWet);
         echoWet.connect(echoOut);
 
-        // 3. Flange stage (Roblox Depth, Mix, Rate)
+        // 3. Flange stage (Roblox Depth, Mix, Rate — short delay comb sweep)
         const flangeIn = audioContext.createGain();
         const flangeOut = audioContext.createGain();
-        const flangeBaseDelay = audioContext.createDelay(0.1);
-        flangeBaseDelay.delayTime.value = 0.002;
+        const flangeBaseDelay = audioContext.createDelay(0.02);
+        flangeBaseDelay.delayTime.value = 0.0012;
         const flangeLfo = audioContext.createOscillator();
         flangeLfo.type = 'sine';
         const flangeDepthGain = audioContext.createGain();
+        const flangeFeedback = audioContext.createGain();
         const flangeWet = audioContext.createGain();
         const flangeDry = audioContext.createGain();
 
@@ -712,30 +715,35 @@ class Extension {
         flangeLfo.connect(flangeDepthGain);
         flangeDepthGain.connect(flangeBaseDelay.delayTime);
         flangeIn.connect(flangeBaseDelay);
+        flangeBaseDelay.connect(flangeFeedback);
+        flangeFeedback.connect(flangeBaseDelay);
         flangeBaseDelay.connect(flangeWet);
         flangeWet.connect(flangeOut);
 
-        // 4. Pitch Shift stage (dual-grain modulated delay lines)
+        // 4. Pitch Shift stage (smooth dual-grain crossfade delay)
         const pitchIn = audioContext.createGain();
         const pitchOut = audioContext.createGain();
         const pitchDry = audioContext.createGain();
         const pitchWet = audioContext.createGain();
 
-        const pitchPhasor = audioContext.createOscillator();
-        pitchPhasor.type = 'sine';
-        const pitchSawShaper = audioContext.createWaveShaper();
-        pitchSawShaper.curve = this._makeSawtoothCurve(2048);
-        const pitchSawGain = audioContext.createGain();
+        const pitchCycleOsc = audioContext.createOscillator();
+        pitchCycleOsc.type = 'sine';
 
-        const pitchDelayA = audioContext.createDelay(0.2);
+        const pitchRampA = audioContext.createWaveShaper();
+        pitchRampA.curve = this._makeRampCurve(2048, false);
+        const pitchSwingGainA = audioContext.createGain();
+        const pitchCenterDelayA = audioContext.createDelay(0.1);
         const pitchWinA = audioContext.createWaveShaper();
-        pitchWinA.curve = this._makePitchShiftWindowCurve(2048, 0);
+        pitchWinA.curve = this._makeCrossfadeWindowCurve(2048, 0);
         const pitchGainA = audioContext.createGain();
         pitchGainA.gain.value = 0;
 
-        const pitchDelayB = audioContext.createDelay(0.2);
+        const pitchRampB = audioContext.createWaveShaper();
+        pitchRampB.curve = this._makeRampCurve(2048, true);
+        const pitchSwingGainB = audioContext.createGain();
+        const pitchCenterDelayB = audioContext.createDelay(0.1);
         const pitchWinB = audioContext.createWaveShaper();
-        pitchWinB.curve = this._makePitchShiftWindowCurve(2048, 0.5);
+        pitchWinB.curve = this._makeCrossfadeWindowCurve(2048, 0.5);
         const pitchGainB = audioContext.createGain();
         pitchGainB.gain.value = 0;
 
@@ -743,22 +751,25 @@ class Extension {
         pitchIn.connect(pitchDry);
         pitchDry.connect(pitchOut);
 
-        pitchPhasor.connect(pitchSawShaper);
-        pitchSawShaper.connect(pitchSawGain);
-        pitchSawGain.connect(pitchDelayA.delayTime);
-        pitchSawGain.connect(pitchDelayB.delayTime);
+        pitchCycleOsc.connect(pitchRampA);
+        pitchRampA.connect(pitchSwingGainA);
+        pitchSwingGainA.connect(pitchCenterDelayA.delayTime);
 
-        pitchPhasor.connect(pitchWinA);
+        pitchCycleOsc.connect(pitchRampB);
+        pitchRampB.connect(pitchSwingGainB);
+        pitchSwingGainB.connect(pitchCenterDelayB.delayTime);
+
+        pitchCycleOsc.connect(pitchWinA);
         pitchWinA.connect(pitchGainA.gain);
-        pitchPhasor.connect(pitchWinB);
+        pitchCycleOsc.connect(pitchWinB);
         pitchWinB.connect(pitchGainB.gain);
 
-        pitchIn.connect(pitchDelayA);
-        pitchDelayA.connect(pitchGainA);
+        pitchIn.connect(pitchCenterDelayA);
+        pitchCenterDelayA.connect(pitchGainA);
         pitchGainA.connect(pitchWet);
 
-        pitchIn.connect(pitchDelayB);
-        pitchDelayB.connect(pitchGainB);
+        pitchIn.connect(pitchCenterDelayB);
+        pitchCenterDelayB.connect(pitchGainB);
         pitchGainB.connect(pitchWet);
 
         pitchWet.connect(pitchOut);
@@ -814,7 +825,7 @@ class Extension {
 
         outputNode.connect(destinationNode);
         flangeLfo.start(0);
-        pitchPhasor.start(0);
+        pitchCycleOsc.start(0);
         tremoloLfo.start(0);
 
         const bundle = {
@@ -830,15 +841,18 @@ class Extension {
             echoDry,
             flangeLfo,
             flangeDepthGain,
+            flangeFeedback,
             flangeWet,
             flangeDry,
-            pitchPhasor,
-            pitchSawShaper,
-            pitchSawGain,
-            pitchDelayA,
+            pitchCycleOsc,
+            pitchRampA,
+            pitchSwingGainA,
+            pitchCenterDelayA,
             pitchWinA,
             pitchGainA,
-            pitchDelayB,
+            pitchRampB,
+            pitchSwingGainB,
+            pitchCenterDelayB,
             pitchWinB,
             pitchGainB,
             pitchWet,
@@ -868,7 +882,7 @@ class Extension {
         const bundle = this.liveFxNodes.get(fxKey);
         if (!bundle) return;
         try { bundle.flangeLfo.stop(); } catch (e) { /* already stopped */ }
-        try { bundle.pitchPhasor.stop(); } catch (e) { /* already stopped */ }
+        try { bundle.pitchCycleOsc.stop(); } catch (e) { /* already stopped */ }
         try { bundle.tremoloLfo.stop(); } catch (e) { /* already stopped */ }
         Object.values(bundle).forEach((node) => {
             if (node && typeof node.disconnect === 'function') {
