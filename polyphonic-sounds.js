@@ -3,8 +3,20 @@ class Extension {
         this.runtime = runtime;
         this.activeSounds = new Map();   // target.id -> Set of { source, gain, panner, finish, soundName }
         this.bufferCache = new Map();    // assetId -> Promise<AudioBuffer>
-        this.effectStates = new Map();   // fxKey -> { distortion, echo, flange, pitchShift, eq, reverb, tremolo }
+        this.effectStates = new Map();   // fxKey -> { distortion, echo, flange, chorus, pitchShift, eq, reverb, tremolo }
         this.liveFxNodes = new Map();    // fxKey -> built Web Audio node references
+        this.lfoBufferCache = new WeakMap(); // AudioContext -> { pitch, chorus } looping control buffers
+
+        // Tunable constants for the Roblox-style modulation effects
+        this.fxConst = {
+            flangeMaxOffsetSec: 0.04,   // Roblox docs: flange Depth is a fraction of a 40 ms max offset
+            flangeMinDelaySec: 0.0002,  // tiny floor so the comb never collapses to exactly 0 delay
+            pitchGrainSec: 0.05,        // sweep window of the dual-tap pitch shifter
+            pitchBufLen: 4096,          // samples in the looping ramp/window control buffer
+            chorusBaseDelaysSec: [0.020, 0.025, 0.030], // three voices
+            chorusMaxModSec: 0.012,     // modulation amplitude at Depth = 1
+            chorusBufLen: 4096
+        };
 
         if (runtime && runtime.on) {
             runtime.on('PROJECT_START', () => this._resetAllEffectsAndTeardown());
@@ -117,12 +129,25 @@ class Extension {
                     }
                 },
                 {
-                    opcode: 'setPitchShift',
+                    opcode: 'setChorus',
                     blockType: 'command',
-                    text: 'set pitch shift [STATE] octave [OCTAVE] mix [MIX]% for sound [TARGET_SOUND] in [SCOPE]',
+                    text: 'set chorus [STATE] depth [DEPTH] mix [MIX] rate [RATE]Hz for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
                         STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
-                        OCTAVE: { type: 'number', defaultValue: 1 },
+                        DEPTH: { type: 'number', defaultValue: 0.15 },
+                        MIX: { type: 'number', defaultValue: 0.5 },
+                        RATE: { type: 'number', defaultValue: 0.5 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setPitchShift',
+                    blockType: 'command',
+                    text: 'set pitch shift [STATE] octave [OCTAVE] (0.5-2) mix [MIX]% for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        OCTAVE: { type: 'number', defaultValue: 1.25 },
                         MIX: { type: 'number', defaultValue: 100 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
@@ -262,6 +287,7 @@ class Extension {
                         { text: 'distortion', value: 'distortion' },
                         { text: 'echo', value: 'echo' },
                         { text: 'flange', value: 'flange' },
+                        { text: 'chorus', value: 'chorus' },
                         { text: 'pitch shift', value: 'pitchShift' },
                         { text: 'equalizer', value: 'eq' },
                         { text: 'reverb', value: 'reverb' },
@@ -274,6 +300,7 @@ class Extension {
                         { text: 'distortion', value: 'distortion' },
                         { text: 'echo', value: 'echo' },
                         { text: 'flange', value: 'flange' },
+                        { text: 'chorus', value: 'chorus' },
                         { text: 'pitch shift', value: 'pitchShift' },
                         { text: 'equalizer', value: 'eq' },
                         { text: 'reverb', value: 'reverb' },
@@ -332,7 +359,8 @@ class Extension {
             distortion: { enabled: false, level: 0.5, mix: 100 },
             echo: { enabled: false, delay: 1, dryLevel: 0, feedback: 0.5, wetLevel: 0 },
             flange: { enabled: false, depth: 0.45, mix: 0.85, rate: 5 },
-            pitchShift: { enabled: false, octave: 1, mix: 100 },
+            chorus: { enabled: false, depth: 0.15, mix: 0.5, rate: 0.5 },
+            pitchShift: { enabled: false, octave: 1.25, mix: 100 },
             eq: { enabled: false, lowGain: 0, midGain: 0, highGain: 0 },
             reverb: { enabled: false, decayTime: 1.5, density: 1, diffusion: 1, dryLevel: -6, wetLevel: 0 },
             tremolo: { enabled: false, depth: 1, duty: 0.5, frequency: 5 }
@@ -461,25 +489,6 @@ class Extension {
         return curve;
     }
 
-    _makeRampCurve(length, invert) {
-        const curve = new Float32Array(length);
-        for (let i = 0; i < length; i++) {
-            const t = i / (length - 1);
-            const val = invert ? (1 - t) : t;
-            curve[i] = val * 2 - 1;
-        }
-        return curve;
-    }
-
-    _makeCrossfadeWindowCurve(length, phaseOffset) {
-        const curve = new Float32Array(length);
-        for (let i = 0; i < length; i++) {
-            const phase = ((i / length) + phaseOffset) % 1;
-            curve[i] = Math.sin(Math.PI * phase);
-        }
-        return curve;
-    }
-
     // Roblox TremoloSoundEffect: Depth (0..1), Duty (0..1), Frequency (0.1..20 Hz)
     _makeTremoloWaveCurve(length, depth, duty) {
         const d = Math.max(0, Math.min(1, Number.isNaN(Number(depth)) ? 1 : Number(depth)));
@@ -537,6 +546,57 @@ class Extension {
         return impulse;
     }
 
+    _clampNum(val, min, max, fallback) {
+        const n = Number(val);
+        if (val === '' || val === null || val === undefined || Number.isNaN(n)) return fallback;
+        return Math.max(min, Math.min(max, n));
+    }
+
+    // Looping control buffer for the pitch shifter. Channels:
+    //   0 = ramp A (0..1 phase), 1 = ramp B (phase + 0.5), 2 = Hann window A, 3 = Hann window B.
+    // Played with loop=true; playbackRate sets the cycle frequency. Both taps stay phase-locked
+    // and the two windows always sum to exactly 1 (constant-gain crossfade).
+    _getPitchCycleBuffer(audioContext) {
+        let entry = this.lfoBufferCache.get(audioContext);
+        if (!entry) { entry = {}; this.lfoBufferCache.set(audioContext, entry); }
+        if (entry.pitch) return entry.pitch;
+
+        const len = this.fxConst.pitchBufLen;
+        const buf = audioContext.createBuffer(4, len, audioContext.sampleRate);
+        const rampA = buf.getChannelData(0);
+        const rampB = buf.getChannelData(1);
+        const winA = buf.getChannelData(2);
+        const winB = buf.getChannelData(3);
+        for (let i = 0; i < len; i++) {
+            const pA = i / len;
+            const pB = (pA + 0.5) % 1;
+            rampA[i] = pA;
+            rampB[i] = pB;
+            winA[i] = Math.pow(Math.sin(Math.PI * pA), 2);
+            winB[i] = Math.pow(Math.sin(Math.PI * pB), 2);
+        }
+        entry.pitch = buf;
+        return buf;
+    }
+
+    // Three sine LFOs 120 degrees apart (one per chorus voice).
+    _getChorusLfoBuffer(audioContext) {
+        let entry = this.lfoBufferCache.get(audioContext);
+        if (!entry) { entry = {}; this.lfoBufferCache.set(audioContext, entry); }
+        if (entry.chorus) return entry.chorus;
+
+        const len = this.fxConst.chorusBufLen;
+        const buf = audioContext.createBuffer(3, len, audioContext.sampleRate);
+        for (let v = 0; v < 3; v++) {
+            const data = buf.getChannelData(v);
+            for (let i = 0; i < len; i++) {
+                data[i] = Math.sin(2 * Math.PI * (i / len + v / 3));
+            }
+        }
+        entry.chorus = buf;
+        return buf;
+    }
+
     _clampRobloxDb(val) {
         const num = Number(val);
         if (Number.isNaN(num)) return 0;
@@ -548,20 +608,26 @@ class Extension {
         return Math.pow(10, db / 20);
     }
 
-    _syncLiveFx(fxKey) {
+    _syncLiveFx(fxKey, immediate = false) {
         const live = this.liveFxNodes.get(fxKey);
         if (!live) return;
         const state = this._getEffectState(fxKey);
         const ctx = live.audioContext;
         const now = ctx.currentTime;
+        // Smooth parameter changes on a live chain; snap instantly when the chain was just built
+        // so freshly built (disabled) stages never leak a 15 ms burst of their default gain.
+        const ramp = (param, value) => {
+            if (immediate) param.value = value;
+            else param.setTargetAtTime(value, now, 0.015);
+        };
 
         // Distortion (Roblox Level 0..1)
         const d = state.distortion;
         const distLevel = Math.max(0, Math.min(1, Number(d.level) || 0));
         live.distortionShaper.curve = this._makeDistortionCurve(distLevel);
         const distActive = d.enabled && distLevel > 0;
-        live.distortionWet.gain.setTargetAtTime(distActive ? (d.mix / 100) : 0, now, 0.015);
-        live.distortionDry.gain.setTargetAtTime(distActive ? (1 - d.mix / 100) : 1, now, 0.015);
+        ramp(live.distortionWet.gain, distActive ? (d.mix / 100) : 0);
+        ramp(live.distortionDry.gain, distActive ? (1 - d.mix / 100) : 1);
 
         // Echo (Roblox Delay 0.01..5s, Feedback 0..1, DryLevel/WetLevel -80..10 dB)
         const e = state.echo;
@@ -569,48 +635,68 @@ class Extension {
         const clampedEchoFb = Math.max(0, Math.min(1.0, Number(e.feedback) || 0));
         const dryGain = this._dbToGain(this._clampRobloxDb(e.dryLevel));
         const wetGain = this._dbToGain(this._clampRobloxDb(e.wetLevel));
-        live.echoDelay.delayTime.setTargetAtTime(clampedDelay, now, 0.015);
-        live.echoFeedback.gain.setTargetAtTime(e.enabled ? clampedEchoFb : 0, now, 0.015);
-        live.echoWet.gain.setTargetAtTime(e.enabled ? wetGain : 0, now, 0.015);
-        live.echoDry.gain.setTargetAtTime(e.enabled ? dryGain : 1, now, 0.015);
+        ramp(live.echoDelay.delayTime, clampedDelay);
+        ramp(live.echoFeedback.gain, e.enabled ? clampedEchoFb : 0);
+        ramp(live.echoWet.gain, e.enabled ? wetGain : 0);
+        ramp(live.echoDry.gain, e.enabled ? dryGain : 1);
 
-        // Flange (Roblox Depth 0.01..1, Mix 0..1, Rate 0..20 Hz — tight comb-filter sweep)
+        // Flange (Roblox: Depth 0.01..1 = fraction of a 40 ms max offset, Mix 0..1 = level of the
+        // delayed copy added on top of the original, Rate 0..20 Hz). The delayed copy sweeps
+        // between ~0 and Depth*40 ms with a sine LFO; no feedback loop (a feedback cycle would force
+        // Web Audio's minimum delay up to 128 samples and wreck the short sweep).
         const f = state.flange;
-        const rate = Math.max(0, Math.min(20, Number(f.rate) || 0));
-        const depth = Math.max(0.01, Math.min(1, Number(f.depth) || 0.45));
-        const mix = Math.max(0, Math.min(1, Number(f.mix) || 0));
-        const sweepRangeSec = depth * 0.0032; // up to 3.2ms sweep above 1.2ms base delay
-        live.flangeLfo.frequency.setTargetAtTime(rate, now, 0.015);
-        live.flangeDepthGain.gain.setTargetAtTime(f.enabled ? sweepRangeSec : 0, now, 0.015);
-        live.flangeFeedback.gain.setTargetAtTime(f.enabled ? (-0.28 * depth) : 0, now, 0.015);
-        live.flangeWet.gain.setTargetAtTime(f.enabled ? (mix * 0.75) : 0, now, 0.015);
-        live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - mix * 0.25) : 1, now, 0.015);
+        const flRate = this._clampNum(f.rate, 0, 20, 5);
+        const flDepth = this._clampNum(f.depth, 0.01, 1, 0.45);
+        const flMix = this._clampNum(f.mix, 0, 1, 0.85);
+        const flSpan = flDepth * this.fxConst.flangeMaxOffsetSec;
+        ramp(live.flangeLfo.frequency, flRate);
+        ramp(live.flangeDelay.delayTime, this.fxConst.flangeMinDelaySec + flSpan / 2);
+        ramp(live.flangeDepthGain.gain, flSpan / 2);
+        ramp(live.flangeWet.gain, f.enabled ? flMix : 0);
+        ramp(live.flangeDry.gain, 1);
 
-        // Pitch Shift (Roblox PitchShiftSoundEffect.Octave: 1 = normal, 2 = +1 octave, 0.5 = -1 octave)
+        // Chorus (Roblox: Depth 0..1, Mix 0..1, Rate 0..20 Hz). Three slightly detuned delayed copies
+        // (20/25/30 ms base delay) with LFOs 120 degrees apart, added on top of the original.
+        const ch = state.chorus;
+        const chRate = this._clampNum(ch.rate, 0, 20, 0.5);
+        const chDepth = this._clampNum(ch.depth, 0, 1, 0.15);
+        const chMix = this._clampNum(ch.mix, 0, 1, 0.5);
+        const chSpan = chDepth * this.fxConst.chorusMaxModSec;
+        ramp(live.chorusLfoSource.playbackRate, chRate * this.fxConst.chorusBufLen / ctx.sampleRate);
+        for (let v = 0; v < 3; v++) {
+            ramp(live[`chorusDelay${v}`].delayTime, this.fxConst.chorusBaseDelaysSec[v]);
+            ramp(live[`chorusDepth${v}`].gain, chSpan);
+            ramp(live[`chorusVoice${v}`].gain, ch.enabled ? chMix * 0.5 : 0);
+        }
+        ramp(live.chorusDry.gain, 1);
+
+        // Pitch Shift (Roblox PitchShiftSoundEffect.Octave 0.5..2 = frequency multiplier, duration unchanged).
+        // Two delay taps whose delay ramps linearly (so the read head moves at `ratio` x real time),
+        // crossfaded with complementary Hann windows. Up: delay falls W -> 0, down: delay rises 0 -> W,
+        // cycle frequency = |ratio - 1| / W.
         const ps = state.pitchShift;
-        const rawOctave = Number(ps.octave);
-        const ratio = Math.max(0.25, Math.min(4, Number.isNaN(rawOctave) ? 1 : rawOctave));
-        const grainDurationSec = 0.035;
-        const centerDelaySec = 0.02;
-        const swingSec = ((1 - ratio) * grainDurationSec) * 0.5;
-        const cycleRate = Math.max(0.001, Math.abs(1 - ratio) / grainDurationSec);
+        const ratio = this._clampNum(ps.octave, 0.5, 2, 1.25);
+        const grain = this.fxConst.pitchGrainSec;
+        const goingUp = ratio >= 1;
+        const cycleHz = Math.abs(1 - ratio) / grain;
+        ramp(live.pitchCycleSource.playbackRate, Math.max(0.0001, cycleHz * this.fxConst.pitchBufLen / ctx.sampleRate));
+        ramp(live.pitchDelayA.delayTime, goingUp ? grain : 0);
+        ramp(live.pitchDelayB.delayTime, goingUp ? grain : 0);
+        ramp(live.pitchSwingGainA.gain, goingUp ? -grain : grain);
+        ramp(live.pitchSwingGainB.gain, goingUp ? -grain : grain);
 
-        live.pitchCycleOsc.frequency.setTargetAtTime(cycleRate, now, 0.015);
-        live.pitchCenterDelayA.delayTime.setTargetAtTime(centerDelaySec, now, 0.015);
-        live.pitchCenterDelayB.delayTime.setTargetAtTime(centerDelaySec, now, 0.015);
-        live.pitchSwingGainA.gain.setTargetAtTime(ratio >= 1 ? -Math.abs(swingSec) : Math.abs(swingSec), now, 0.015);
-        live.pitchSwingGainB.gain.setTargetAtTime(ratio >= 1 ? -Math.abs(swingSec) : Math.abs(swingSec), now, 0.015);
-
-        const psMix = Math.max(0, Math.min(100, Number(ps.mix) || 0)) / 100;
-        const activePsMix = (ps.enabled && Math.abs(ratio - 1) > 0.0001) ? psMix : 0;
-        live.pitchWet.gain.setTargetAtTime(activePsMix, now, 0.015);
-        live.pitchDry.gain.setTargetAtTime(1 - activePsMix, now, 0.015);
+        const psMix = this._clampNum(ps.mix, 0, 100, 100) / 100;
+        const psActive = ps.enabled && Math.abs(ratio - 1) > 0.0001;
+        ramp(live.pitchWet.gain, psActive ? psMix : 0);
+        ramp(live.pitchDry.gain, psActive ? 1 - psMix : 1);
+        // Delay the dry path by the taps' average delay so partial mixes don't comb-filter.
+        ramp(live.pitchDryDelay.delayTime, psActive ? grain / 2 : 0);
 
         // Equalizer (Roblox LowGain / MidGain / HighGain in [-80..10] dB)
         const eq = state.eq;
-        live.eqLow.gain.setTargetAtTime(eq.enabled ? this._clampRobloxDb(eq.lowGain) : 0, now, 0.015);
-        live.eqMid.gain.setTargetAtTime(eq.enabled ? this._clampRobloxDb(eq.midGain) : 0, now, 0.015);
-        live.eqHigh.gain.setTargetAtTime(eq.enabled ? this._clampRobloxDb(eq.highGain) : 0, now, 0.015);
+        ramp(live.eqLow.gain, eq.enabled ? this._clampRobloxDb(eq.lowGain) : 0);
+        ramp(live.eqMid.gain, eq.enabled ? this._clampRobloxDb(eq.midGain) : 0);
+        ramp(live.eqHigh.gain, eq.enabled ? this._clampRobloxDb(eq.highGain) : 0);
 
         // Reverb (Roblox DecayTime 0.1..20, Density 0..1, Diffusion 0..1, DryLevel/WetLevel -80..10 dB)
         const rev = state.reverb;
@@ -625,8 +711,8 @@ class Extension {
             live.reverbConvolver.buffer = this._makeReverbImpulse(ctx, revDecay, revDensity, revDiffusion);
             live.reverbSignature = impulseSig;
         }
-        live.reverbDry.gain.setTargetAtTime(rev.enabled ? revDryGain : 1, now, 0.015);
-        live.reverbWet.gain.setTargetAtTime(rev.enabled ? revWetGain : 0, now, 0.015);
+        ramp(live.reverbDry.gain, rev.enabled ? revDryGain : 1);
+        ramp(live.reverbWet.gain, rev.enabled ? revWetGain : 0);
 
         // Tremolo (Roblox Depth 0..1, Duty 0..1, Frequency 0.1..20 Hz)
         const tr = state.tremolo;
@@ -639,13 +725,13 @@ class Extension {
             live.tremoloShaper.curve = this._makeTremoloWaveCurve(2048, trDepth, trDuty);
             live.tremoloSignature = tremSig;
         }
-        live.tremoloLfo.frequency.setTargetAtTime(trFreq, now, 0.015);
+        ramp(live.tremoloLfo.frequency, trFreq);
         if (tr.enabled && trDepth > 0) {
-            live.tremoloBypassGain.gain.setTargetAtTime(0, now, 0.015);
-            live.tremoloModGain.gain.setTargetAtTime(1, now, 0.015);
+            ramp(live.tremoloBypassGain.gain, 0);
+            ramp(live.tremoloModGain.gain, 1);
         } else {
-            live.tremoloBypassGain.gain.setTargetAtTime(1, now, 0.015);
-            live.tremoloModGain.gain.setTargetAtTime(0, now, 0.015);
+            ramp(live.tremoloBypassGain.gain, 1);
+            ramp(live.tremoloModGain.gain, 0);
         }
     }
 
@@ -696,85 +782,104 @@ class Extension {
         echoDelay.connect(echoWet);
         echoWet.connect(echoOut);
 
-        // 3. Flange stage (Roblox Depth, Mix, Rate — short delay comb sweep)
+        // 3. Flange stage (delayed copy swept by a sine LFO, added to the dry signal)
         const flangeIn = audioContext.createGain();
         const flangeOut = audioContext.createGain();
-        const flangeBaseDelay = audioContext.createDelay(0.02);
-        flangeBaseDelay.delayTime.value = 0.0012;
+        const flangeDry = audioContext.createGain();
+        const flangeDelay = audioContext.createDelay(0.1);
         const flangeLfo = audioContext.createOscillator();
         flangeLfo.type = 'sine';
         const flangeDepthGain = audioContext.createGain();
-        const flangeFeedback = audioContext.createGain();
         const flangeWet = audioContext.createGain();
-        const flangeDry = audioContext.createGain();
 
         echoOut.connect(flangeIn);
         flangeIn.connect(flangeDry);
         flangeDry.connect(flangeOut);
 
         flangeLfo.connect(flangeDepthGain);
-        flangeDepthGain.connect(flangeBaseDelay.delayTime);
-        flangeIn.connect(flangeBaseDelay);
-        flangeBaseDelay.connect(flangeFeedback);
-        flangeFeedback.connect(flangeBaseDelay);
-        flangeBaseDelay.connect(flangeWet);
+        flangeDepthGain.connect(flangeDelay.delayTime);
+        flangeIn.connect(flangeDelay);
+        flangeDelay.connect(flangeWet);
         flangeWet.connect(flangeOut);
 
-        // 4. Pitch Shift stage (smooth dual-grain crossfade delay)
+        // 4. Chorus stage (3 detuned voices, LFOs 120 degrees apart, added to the dry signal)
+        const chorusIn = audioContext.createGain();
+        const chorusOut = audioContext.createGain();
+        const chorusDry = audioContext.createGain();
+        const chorusLfoSource = audioContext.createBufferSource();
+        chorusLfoSource.buffer = this._getChorusLfoBuffer(audioContext);
+        chorusLfoSource.loop = true;
+        const chorusLfoSplit = audioContext.createChannelSplitter(3);
+        chorusLfoSource.connect(chorusLfoSplit);
+
+        flangeOut.connect(chorusIn);
+        chorusIn.connect(chorusDry);
+        chorusDry.connect(chorusOut);
+
+        const chorusNodes = {};
+        for (let v = 0; v < 3; v++) {
+            const delay = audioContext.createDelay(0.1);
+            const depthGain = audioContext.createGain();
+            const voiceGain = audioContext.createGain();
+            chorusLfoSplit.connect(depthGain, v);
+            depthGain.connect(delay.delayTime);
+            chorusIn.connect(delay);
+            delay.connect(voiceGain);
+            voiceGain.connect(chorusOut);
+            chorusNodes[`chorusDelay${v}`] = delay;
+            chorusNodes[`chorusDepth${v}`] = depthGain;
+            chorusNodes[`chorusVoice${v}`] = voiceGain;
+        }
+
+        // 5. Pitch Shift stage (dual-tap sawtooth-ramped delay, Hann-windowed crossfade)
         const pitchIn = audioContext.createGain();
         const pitchOut = audioContext.createGain();
         const pitchDry = audioContext.createGain();
+        const pitchDryDelay = audioContext.createDelay(0.1);
         const pitchWet = audioContext.createGain();
 
-        const pitchCycleOsc = audioContext.createOscillator();
-        pitchCycleOsc.type = 'sine';
+        const pitchCycleSource = audioContext.createBufferSource();
+        pitchCycleSource.buffer = this._getPitchCycleBuffer(audioContext);
+        pitchCycleSource.loop = true;
+        const pitchCycleSplit = audioContext.createChannelSplitter(4);
+        pitchCycleSource.connect(pitchCycleSplit);
 
-        const pitchRampA = audioContext.createWaveShaper();
-        pitchRampA.curve = this._makeRampCurve(2048, false);
+        const pitchDelayA = audioContext.createDelay(0.1);
         const pitchSwingGainA = audioContext.createGain();
-        const pitchCenterDelayA = audioContext.createDelay(0.1);
-        const pitchWinA = audioContext.createWaveShaper();
-        pitchWinA.curve = this._makeCrossfadeWindowCurve(2048, 0);
         const pitchGainA = audioContext.createGain();
         pitchGainA.gain.value = 0;
 
-        const pitchRampB = audioContext.createWaveShaper();
-        pitchRampB.curve = this._makeRampCurve(2048, true);
+        const pitchDelayB = audioContext.createDelay(0.1);
         const pitchSwingGainB = audioContext.createGain();
-        const pitchCenterDelayB = audioContext.createDelay(0.1);
-        const pitchWinB = audioContext.createWaveShaper();
-        pitchWinB.curve = this._makeCrossfadeWindowCurve(2048, 0.5);
         const pitchGainB = audioContext.createGain();
         pitchGainB.gain.value = 0;
 
-        flangeOut.connect(pitchIn);
+        chorusOut.connect(pitchIn);
         pitchIn.connect(pitchDry);
-        pitchDry.connect(pitchOut);
+        pitchDry.connect(pitchDryDelay);
+        pitchDryDelay.connect(pitchOut);
 
-        pitchCycleOsc.connect(pitchRampA);
-        pitchRampA.connect(pitchSwingGainA);
-        pitchSwingGainA.connect(pitchCenterDelayA.delayTime);
+        // ramp A/B -> swing gain -> tap delay time
+        pitchCycleSplit.connect(pitchSwingGainA, 0);
+        pitchSwingGainA.connect(pitchDelayA.delayTime);
+        pitchCycleSplit.connect(pitchSwingGainB, 1);
+        pitchSwingGainB.connect(pitchDelayB.delayTime);
 
-        pitchCycleOsc.connect(pitchRampB);
-        pitchRampB.connect(pitchSwingGainB);
-        pitchSwingGainB.connect(pitchCenterDelayB.delayTime);
+        // window A/B -> tap gain
+        pitchCycleSplit.connect(pitchGainA.gain, 2);
+        pitchCycleSplit.connect(pitchGainB.gain, 3);
 
-        pitchCycleOsc.connect(pitchWinA);
-        pitchWinA.connect(pitchGainA.gain);
-        pitchCycleOsc.connect(pitchWinB);
-        pitchWinB.connect(pitchGainB.gain);
-
-        pitchIn.connect(pitchCenterDelayA);
-        pitchCenterDelayA.connect(pitchGainA);
+        pitchIn.connect(pitchDelayA);
+        pitchDelayA.connect(pitchGainA);
         pitchGainA.connect(pitchWet);
 
-        pitchIn.connect(pitchCenterDelayB);
-        pitchCenterDelayB.connect(pitchGainB);
+        pitchIn.connect(pitchDelayB);
+        pitchDelayB.connect(pitchGainB);
         pitchGainB.connect(pitchWet);
 
         pitchWet.connect(pitchOut);
 
-        // 5. Equalizer stage (Roblox LowGain <=400Hz, MidGain 400-4000Hz, HighGain >=4000Hz)
+        // 6. Equalizer stage (Roblox LowGain <=400Hz, MidGain 400-4000Hz, HighGain >=4000Hz)
         const eqLow = audioContext.createBiquadFilter();
         eqLow.type = 'lowshelf';
         eqLow.frequency.value = 400;
@@ -792,7 +897,7 @@ class Extension {
         eqLow.connect(eqMid);
         eqMid.connect(eqHigh);
 
-        // 6. Reverb stage (Roblox DecayTime, Density, Diffusion, DryLevel, WetLevel)
+        // 7. Reverb stage (Roblox DecayTime, Density, Diffusion, DryLevel, WetLevel)
         const reverbIn = audioContext.createGain();
         const reverbOut = audioContext.createGain();
         const reverbDry = audioContext.createGain();
@@ -807,7 +912,7 @@ class Extension {
         reverbConvolver.connect(reverbWet);
         reverbWet.connect(reverbOut);
 
-        // 7. Tremolo stage (Roblox Depth, Duty, Frequency)
+        // 8. Tremolo stage (Roblox Depth, Duty, Frequency)
         const tremoloBypassGain = audioContext.createGain();
         const tremoloModGain = audioContext.createGain();
         const tremoloLfo = audioContext.createOscillator();
@@ -825,7 +930,8 @@ class Extension {
 
         outputNode.connect(destinationNode);
         flangeLfo.start(0);
-        pitchCycleOsc.start(0);
+        chorusLfoSource.start(0);
+        pitchCycleSource.start(0);
         tremoloLfo.start(0);
 
         const bundle = {
@@ -840,23 +946,27 @@ class Extension {
             echoWet,
             echoDry,
             flangeLfo,
+            flangeDelay,
             flangeDepthGain,
-            flangeFeedback,
             flangeWet,
             flangeDry,
-            pitchCycleOsc,
-            pitchRampA,
+            chorusLfoSource,
+            chorusLfoSplit,
+            chorusDry,
+            chorusIn,
+            chorusOut,
+            ...chorusNodes,
+            pitchCycleSource,
+            pitchCycleSplit,
             pitchSwingGainA,
-            pitchCenterDelayA,
-            pitchWinA,
+            pitchDelayA,
             pitchGainA,
-            pitchRampB,
             pitchSwingGainB,
-            pitchCenterDelayB,
-            pitchWinB,
+            pitchDelayB,
             pitchGainB,
             pitchWet,
             pitchDry,
+            pitchDryDelay,
             eqLow,
             eqMid,
             eqHigh,
@@ -874,7 +984,7 @@ class Extension {
         };
 
         this.liveFxNodes.set(fxKey, bundle);
-        this._syncLiveFx(fxKey);
+        this._syncLiveFx(fxKey, true);
         return bundle;
     }
 
@@ -882,7 +992,8 @@ class Extension {
         const bundle = this.liveFxNodes.get(fxKey);
         if (!bundle) return;
         try { bundle.flangeLfo.stop(); } catch (e) { /* already stopped */ }
-        try { bundle.pitchCycleOsc.stop(); } catch (e) { /* already stopped */ }
+        try { bundle.chorusLfoSource.stop(); } catch (e) { /* already stopped */ }
+        try { bundle.pitchCycleSource.stop(); } catch (e) { /* already stopped */ }
         try { bundle.tremoloLfo.stop(); } catch (e) { /* already stopped */ }
         Object.values(bundle).forEach((node) => {
             if (node && typeof node.disconnect === 'function') {
@@ -916,6 +1027,7 @@ class Extension {
             state.distortion.enabled ||
             state.echo.enabled ||
             state.flange.enabled ||
+            state.chorus.enabled ||
             state.pitchShift.enabled ||
             state.eq.enabled ||
             state.reverb.enabled ||
@@ -984,6 +1096,15 @@ class Extension {
 
     setFlange(args, util) {
         this._applyCombinedEffect('flange', {
+            enabled: args.STATE,
+            depth: args.DEPTH,
+            mix: args.MIX,
+            rate: args.RATE
+        }, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
+    setChorus(args, util) {
+        this._applyCombinedEffect('chorus', {
             enabled: args.STATE,
             depth: args.DEPTH,
             mix: args.MIX,
@@ -1275,7 +1396,7 @@ window.tempExt = {
     l10n: {
         en: {
             'polyphonicSounds.name': 'Polyphonic & Clone Sounds',
-            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift/distortion/echo/flange/EQ/reverb/tremolo, pan, loop controls, and inline SFX modifier blocks.'
+            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift/distortion/echo/flange/chorus/EQ/reverb/tremolo, pan, loop controls, and inline SFX modifier blocks.'
         }
     }
 };
