@@ -75,18 +75,103 @@ class Extension {
                 },
                 {
                     blockType: 'label',
-                    text: 'SFX Control (Distortion / Echo / Flange / Pitch Shift / EQ / Reverb / Tremolo)'
+                    text: 'SFX Modifiers'
                 },
                 {
-                    opcode: 'setEffectEnabled',
+                    opcode: 'setDistortion',
                     blockType: 'command',
-                    text: 'set [EFFECT] [STATE] for sound [TARGET_SOUND] in [SCOPE]',
+                    text: 'set distortion [STATE] level [LEVEL] (0-1) mix [MIX]% for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
-                        EFFECT: { type: 'string', menu: 'toggleEffectMenu', defaultValue: 'distortion' },
                         STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        LEVEL: { type: 'number', defaultValue: 0.5 },
+                        MIX: { type: 'number', defaultValue: 100 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
+                },
+                {
+                    opcode: 'setEcho',
+                    blockType: 'command',
+                    text: 'set echo [STATE] delay [DELAY]s dry [DRY_LEVEL]dB feedback [FEEDBACK] wet [WET_LEVEL]dB for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        DELAY: { type: 'number', defaultValue: 1 },
+                        DRY_LEVEL: { type: 'number', defaultValue: 0 },
+                        FEEDBACK: { type: 'number', defaultValue: 0.5 },
+                        WET_LEVEL: { type: 'number', defaultValue: 0 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setFlange',
+                    blockType: 'command',
+                    text: 'set flange [STATE] depth [DEPTH] mix [MIX] rate [RATE]Hz for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        DEPTH: { type: 'number', defaultValue: 0.45 },
+                        MIX: { type: 'number', defaultValue: 0.85 },
+                        RATE: { type: 'number', defaultValue: 5 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setPitchShift',
+                    blockType: 'command',
+                    text: 'set pitch shift [STATE] octave [OCTAVE] mix [MIX]% for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        OCTAVE: { type: 'number', defaultValue: 1 },
+                        MIX: { type: 'number', defaultValue: 100 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setEq',
+                    blockType: 'command',
+                    text: 'set equalizer [STATE] low [LOW_GAIN]dB mid [MID_GAIN]dB high [HIGH_GAIN]dB for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        LOW_GAIN: { type: 'number', defaultValue: 0 },
+                        MID_GAIN: { type: 'number', defaultValue: 0 },
+                        HIGH_GAIN: { type: 'number', defaultValue: 0 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setReverb',
+                    blockType: 'command',
+                    text: 'set reverb [STATE] decay [DECAY_TIME]s density [DENSITY] diffusion [DIFFUSION] dry [DRY_LEVEL]dB wet [WET_LEVEL]dB for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        DECAY_TIME: { type: 'number', defaultValue: 1.5 },
+                        DENSITY: { type: 'number', defaultValue: 1 },
+                        DIFFUSION: { type: 'number', defaultValue: 1 },
+                        DRY_LEVEL: { type: 'number', defaultValue: -6 },
+                        WET_LEVEL: { type: 'number', defaultValue: 0 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setTremolo',
+                    blockType: 'command',
+                    text: 'set tremolo [STATE] depth [DEPTH] duty [DUTY] freq [FREQUENCY]Hz for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
+                        DEPTH: { type: 'number', defaultValue: 1 },
+                        DUTY: { type: 'number', defaultValue: 0.5 },
+                        FREQUENCY: { type: 'number', defaultValue: 5 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    blockType: 'label',
+                    text: 'SFX State & Reset'
                 },
                 {
                     opcode: 'isEffectEnabled',
@@ -104,87 +189,6 @@ class Extension {
                     text: 'reset [RESET_EFFECT] effect to base values for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
                         RESET_EFFECT: { type: 'string', menu: 'resetEffectMenu', defaultValue: 'all' },
-                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
-                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
-                    }
-                },
-                {
-                    blockType: 'label',
-                    text: 'SFX Properties'
-                },
-                {
-                    opcode: 'setDistortionProperty',
-                    blockType: 'command',
-                    text: 'set distortion [DIST_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
-                    arguments: {
-                        DIST_PROP: { type: 'string', menu: 'distortionPropMenu', defaultValue: 'level' },
-                        VALUE: { type: 'number', defaultValue: 0.5 },
-                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
-                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
-                    }
-                },
-                {
-                    opcode: 'setEchoProperty',
-                    blockType: 'command',
-                    text: 'set echo [ECHO_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
-                    arguments: {
-                        ECHO_PROP: { type: 'string', menu: 'echoPropMenu', defaultValue: 'delay' },
-                        VALUE: { type: 'number', defaultValue: 1 },
-                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
-                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
-                    }
-                },
-                {
-                    opcode: 'setFlangeProperty',
-                    blockType: 'command',
-                    text: 'set flange [FLANGE_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
-                    arguments: {
-                        FLANGE_PROP: { type: 'string', menu: 'flangePropMenu', defaultValue: 'rate' },
-                        VALUE: { type: 'number', defaultValue: 5 },
-                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
-                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
-                    }
-                },
-                {
-                    opcode: 'setPitchShiftProperty',
-                    blockType: 'command',
-                    text: 'set pitch shift [PITCH_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
-                    arguments: {
-                        PITCH_PROP: { type: 'string', menu: 'pitchShiftPropMenu', defaultValue: 'octave' },
-                        VALUE: { type: 'number', defaultValue: 1 },
-                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
-                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
-                    }
-                },
-                {
-                    opcode: 'setEqProperty',
-                    blockType: 'command',
-                    text: 'set equalizer [EQ_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
-                    arguments: {
-                        EQ_PROP: { type: 'string', menu: 'eqPropMenu', defaultValue: 'lowGain' },
-                        VALUE: { type: 'number', defaultValue: 0 },
-                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
-                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
-                    }
-                },
-                {
-                    opcode: 'setReverbProperty',
-                    blockType: 'command',
-                    text: 'set reverb [REVERB_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
-                    arguments: {
-                        REVERB_PROP: { type: 'string', menu: 'reverbPropMenu', defaultValue: 'decayTime' },
-                        VALUE: { type: 'number', defaultValue: 1.5 },
-                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
-                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
-                    }
-                },
-                {
-                    opcode: 'setTremoloProperty',
-                    blockType: 'command',
-                    text: 'set tremolo [TREMOLO_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
-                    arguments: {
-                        TREMOLO_PROP: { type: 'string', menu: 'tremoloPropMenu', defaultValue: 'frequency' },
-                        VALUE: { type: 'number', defaultValue: 5 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
@@ -241,6 +245,7 @@ class Extension {
                     ]
                 },
                 toggleMenu: {
+                    acceptReporters: true,
                     items: [
                         { text: 'on', value: 'on' },
                         { text: 'off', value: 'off' }
@@ -250,18 +255,6 @@ class Extension {
                     items: [
                         { text: 'this clone', value: 'this clone' },
                         { text: 'whole sprite', value: 'whole sprite' }
-                    ]
-                },
-                toggleEffectMenu: {
-                    items: [
-                        { text: 'all', value: 'all' },
-                        { text: 'distortion', value: 'distortion' },
-                        { text: 'echo', value: 'echo' },
-                        { text: 'flange', value: 'flange' },
-                        { text: 'pitch shift', value: 'pitchShift' },
-                        { text: 'equalizer', value: 'eq' },
-                        { text: 'reverb', value: 'reverb' },
-                        { text: 'tremolo', value: 'tremolo' }
                     ]
                 },
                 effectMenu: {
@@ -285,56 +278,6 @@ class Extension {
                         { text: 'equalizer', value: 'eq' },
                         { text: 'reverb', value: 'reverb' },
                         { text: 'tremolo', value: 'tremolo' }
-                    ]
-                },
-                distortionPropMenu: {
-                    items: [
-                        { text: 'level (0-1)', value: 'level' },
-                        { text: 'mix (0-100)', value: 'mix' }
-                    ]
-                },
-                echoPropMenu: {
-                    items: [
-                        { text: 'delay (0.01-5)', value: 'delay' },
-                        { text: 'dryLevel (-80-10)', value: 'dryLevel' },
-                        { text: 'feedback (0-1)', value: 'feedback' },
-                        { text: 'wetLevel (-80-10)', value: 'wetLevel' }
-                    ]
-                },
-                flangePropMenu: {
-                    items: [
-                        { text: 'depth (0.01-1)', value: 'depth' },
-                        { text: 'mix (0-1)', value: 'mix' },
-                        { text: 'rate (0-20)', value: 'rate' }
-                    ]
-                },
-                pitchShiftPropMenu: {
-                    items: [
-                        { text: 'octave (0.25-4)', value: 'octave' },
-                        { text: 'mix (0-100)', value: 'mix' }
-                    ]
-                },
-                eqPropMenu: {
-                    items: [
-                        { text: 'lowGain (-80-10)', value: 'lowGain' },
-                        { text: 'midGain (-80-10)', value: 'midGain' },
-                        { text: 'highGain (-80-10)', value: 'highGain' }
-                    ]
-                },
-                reverbPropMenu: {
-                    items: [
-                        { text: 'decayTime (0.1-20)', value: 'decayTime' },
-                        { text: 'density (0-1)', value: 'density' },
-                        { text: 'diffusion (0-1)', value: 'diffusion' },
-                        { text: 'dryLevel (-80-10)', value: 'dryLevel' },
-                        { text: 'wetLevel (-80-10)', value: 'wetLevel' }
-                    ]
-                },
-                tremoloPropMenu: {
-                    items: [
-                        { text: 'depth (0-1)', value: 'depth' },
-                        { text: 'duty (0-1)', value: 'duty' },
-                        { text: 'frequency (0.1-20)', value: 'frequency' }
                     ]
                 },
                 readPropMenu: {
@@ -396,6 +339,12 @@ class Extension {
         };
     }
 
+    _parseToggleState(stateArg) {
+        if (typeof stateArg === 'boolean') return stateArg;
+        const normalized = String(stateArg ?? '').trim().toLowerCase();
+        return normalized === 'on' || normalized === 'true' || normalized === '1';
+    }
+
     _resetAllEffectsAndTeardown() {
         this._teardownAllFx();
         this.effectStates.clear();
@@ -453,6 +402,27 @@ class Extension {
         }
 
         return this._getEffectState(exactKey);
+    }
+
+    _applyCombinedEffect(effectName, updates, soundArg, scopeArg, util) {
+        if (!util || !util.target) return;
+        const fxKey = this._getFxKey(util.target, scopeArg, soundArg);
+        const state = this._getEffectState(fxKey);
+        const eff = state[effectName];
+        if (!eff) return;
+
+        Object.entries(updates).forEach(([key, rawVal]) => {
+            if (key === 'enabled') {
+                eff.enabled = this._parseToggleState(rawVal);
+            } else {
+                const num = Number(rawVal);
+                if (!Number.isNaN(num)) {
+                    eff[key] = num;
+                }
+            }
+        });
+
+        this._syncLiveFx(fxKey);
     }
 
     // Roblox DistortionSoundEffect-style curve: Level in [0..1], 0 = clean/no distortion, higher = fuzz/clip overdrive
@@ -528,11 +498,9 @@ class Extension {
         const length = Math.max(1, Math.floor(sampleRate * Math.min(decay, 12)));
         const impulse = audioContext.createBuffer(2, length, sampleRate);
 
-        // Lower diffusion = sparser, more discrete early reflections; higher = smoother dense tail
         const stepInterval = Math.max(1, Math.floor((1 - diff * 0.92) * 180) + 1);
         const keepProbability = 0.15 + dens * 0.85;
 
-        // Deterministic PRNG per impulse so parameter updates stay smooth without harsh pops
         let seed = Math.floor(decay * 1000 + dens * 997 + diff * 499) || 1;
         const nextRand = () => {
             seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -915,16 +883,6 @@ class Extension {
         Array.from(this.liveFxNodes.keys()).forEach((key) => this._teardownScopeFx(key));
     }
 
-    _setEffectProp(effectName, propName, value, soundArg, scopeArg, util) {
-        if (!util || !util.target) return;
-        const fxKey = this._getFxKey(util.target, scopeArg, soundArg);
-        const state = this._getEffectState(fxKey);
-        const num = Number(value);
-        if (Number.isNaN(num)) return;
-        state[effectName][propName] = num;
-        this._syncLiveFx(fxKey);
-    }
-
     _hasAnyEnabledFx(fxKey) {
         const state = this._getEffectState(fxKey);
         return Boolean(
@@ -979,26 +937,68 @@ class Extension {
         });
     }
 
-    setEffectEnabled(args, util) {
-        if (!util || !util.target) return;
-        const effectName = String(args.EFFECT);
-        const isEnabled = String(args.STATE) === 'on';
-        const fxKey = this._getFxKey(util.target, args.SCOPE, args.TARGET_SOUND);
-        const state = this._getEffectState(fxKey);
+    setDistortion(args, util) {
+        this._applyCombinedEffect('distortion', {
+            enabled: args.STATE,
+            level: args.LEVEL,
+            mix: args.MIX
+        }, args.TARGET_SOUND, args.SCOPE, util);
+    }
 
-        if (effectName === 'all') {
-            Object.keys(state).forEach((k) => {
-                if (state[k] && typeof state[k].enabled === 'boolean') {
-                    state[k].enabled = isEnabled;
-                }
-            });
-            this._syncLiveFx(fxKey);
-            return;
-        }
+    setEcho(args, util) {
+        this._applyCombinedEffect('echo', {
+            enabled: args.STATE,
+            delay: args.DELAY,
+            dryLevel: args.DRY_LEVEL,
+            feedback: args.FEEDBACK,
+            wetLevel: args.WET_LEVEL
+        }, args.TARGET_SOUND, args.SCOPE, util);
+    }
 
-        if (!state[effectName]) return;
-        state[effectName].enabled = isEnabled;
-        this._syncLiveFx(fxKey);
+    setFlange(args, util) {
+        this._applyCombinedEffect('flange', {
+            enabled: args.STATE,
+            depth: args.DEPTH,
+            mix: args.MIX,
+            rate: args.RATE
+        }, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
+    setPitchShift(args, util) {
+        this._applyCombinedEffect('pitchShift', {
+            enabled: args.STATE,
+            octave: args.OCTAVE,
+            mix: args.MIX
+        }, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
+    setEq(args, util) {
+        this._applyCombinedEffect('eq', {
+            enabled: args.STATE,
+            lowGain: args.LOW_GAIN,
+            midGain: args.MID_GAIN,
+            highGain: args.HIGH_GAIN
+        }, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
+    setReverb(args, util) {
+        this._applyCombinedEffect('reverb', {
+            enabled: args.STATE,
+            decayTime: args.DECAY_TIME,
+            density: args.DENSITY,
+            diffusion: args.DIFFUSION,
+            dryLevel: args.DRY_LEVEL,
+            wetLevel: args.WET_LEVEL
+        }, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
+    setTremolo(args, util) {
+        this._applyCombinedEffect('tremolo', {
+            enabled: args.STATE,
+            depth: args.DEPTH,
+            duty: args.DUTY,
+            frequency: args.FREQUENCY
+        }, args.TARGET_SOUND, args.SCOPE, util);
     }
 
     isEffectEnabled(args, util) {
@@ -1022,34 +1022,6 @@ class Extension {
             state[targetEffect] = { ...defaults[targetEffect] };
         }
         this._syncLiveFx(fxKey);
-    }
-
-    setDistortionProperty(args, util) {
-        this._setEffectProp('distortion', String(args.DIST_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
-    }
-
-    setEchoProperty(args, util) {
-        this._setEffectProp('echo', String(args.ECHO_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
-    }
-
-    setFlangeProperty(args, util) {
-        this._setEffectProp('flange', String(args.FLANGE_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
-    }
-
-    setPitchShiftProperty(args, util) {
-        this._setEffectProp('pitchShift', String(args.PITCH_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
-    }
-
-    setEqProperty(args, util) {
-        this._setEffectProp('eq', String(args.EQ_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
-    }
-
-    setReverbProperty(args, util) {
-        this._setEffectProp('reverb', String(args.REVERB_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
-    }
-
-    setTremoloProperty(args, util) {
-        this._setEffectProp('tremolo', String(args.TREMOLO_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
     }
 
     getSfxValue(args, util) {
@@ -1275,7 +1247,7 @@ window.tempExt = {
     l10n: {
         en: {
             'polyphonicSounds.name': 'Polyphonic & Clone Sounds',
-            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift/distortion/echo/flange/EQ/reverb/tremolo, pan, loop controls, per-sound or all-sound SFX chains, and live modifiers.'
+            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift/distortion/echo/flange/EQ/reverb/tremolo, pan, loop controls, and inline SFX modifier blocks.'
         }
     }
 };
