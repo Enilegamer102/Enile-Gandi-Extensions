@@ -39,11 +39,11 @@ class Extension {
                 {
                     opcode: 'playSoundPolyWithOptions',
                     blockType: 'command',
-                    text: 'play sound [SOUND] with volume [VOL]% pitch [PITCH] pan [PAN] loop [LOOP]',
+                    text: 'play sound [SOUND] with volume [VOL]% speed [PITCH] pan [PAN] loop [LOOP]',
                     arguments: {
                         SOUND: { type: 'string', menu: 'soundsMenu' },
                         VOL: { type: 'number', defaultValue: 100 },
-                        PITCH: { type: 'number', defaultValue: 0 },
+                        PITCH: { type: 'number', defaultValue: 1 },
                         PAN: { type: 'number', defaultValue: 0 },
                         LOOP: { type: 'string', menu: 'loopMenu', defaultValue: 'off' }
                     }
@@ -51,11 +51,11 @@ class Extension {
                 {
                     opcode: 'playSoundPolyUntilDone',
                     blockType: 'command',
-                    text: 'play sound [SOUND] until done with volume [VOL]% pitch [PITCH] pan [PAN]',
+                    text: 'play sound [SOUND] until done with volume [VOL]% speed [PITCH] pan [PAN]',
                     arguments: {
                         SOUND: { type: 'string', menu: 'soundsMenu' },
                         VOL: { type: 'number', defaultValue: 100 },
-                        PITCH: { type: 'number', defaultValue: 0 },
+                        PITCH: { type: 'number', defaultValue: 1 },
                         PAN: { type: 'number', defaultValue: 0 }
                     }
                 },
@@ -150,8 +150,8 @@ class Extension {
                     blockType: 'command',
                     text: 'set pitch shift [PITCH_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
-                        PITCH_PROP: { type: 'string', menu: 'pitchShiftPropMenu', defaultValue: 'pitch' },
-                        VALUE: { type: 'number', defaultValue: 0 },
+                        PITCH_PROP: { type: 'string', menu: 'pitchShiftPropMenu', defaultValue: 'octave' },
+                        VALUE: { type: 'number', defaultValue: 1 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
@@ -214,7 +214,7 @@ class Extension {
                 propertyMenu: {
                     items: [
                         { text: 'volume (%)', value: 'volume' },
-                        { text: 'pitch (semitones)', value: 'pitch' },
+                        { text: 'speed (x)', value: 'pitch' },
                         { text: 'pan (-100 to 100)', value: 'pan' }
                     ]
                 },
@@ -282,7 +282,7 @@ class Extension {
                 },
                 pitchShiftPropMenu: {
                     items: [
-                        { text: 'pitch (semitones)', value: 'pitch' },
+                        { text: 'octave (0.25-4)', value: 'octave' },
                         { text: 'mix (0-100)', value: 'mix' }
                     ]
                 },
@@ -302,7 +302,7 @@ class Extension {
                         { text: 'feedback', value: 'feedback' },
                         { text: 'rate', value: 'rate' },
                         { text: 'depth', value: 'depth' },
-                        { text: 'pitch', value: 'pitch' },
+                        { text: 'octave', value: 'octave' },
                         { text: 'low', value: 'low' },
                         { text: 'mid', value: 'mid' },
                         { text: 'high', value: 'high' },
@@ -339,7 +339,7 @@ class Extension {
             distortion: { enabled: false, amount: 50, mix: 100 },
             echo: { enabled: false, delay: 0.25, feedback: 40, mix: 45 },
             flange: { enabled: false, rate: 1.5, depth: 50, feedback: 40, mix: 50 },
-            pitchShift: { enabled: false, pitch: 0, mix: 100 },
+            pitchShift: { enabled: false, octave: 1, mix: 100 },
             eq: { enabled: false, low: 0, mid: 0, high: 0, mix: 100 }
         };
     }
@@ -347,6 +347,12 @@ class Extension {
     _resetAllEffectsAndTeardown() {
         this._teardownAllFx();
         this.effectStates.clear();
+    }
+
+    _clampPlaybackSpeed(val) {
+        const num = Number(val);
+        if (Number.isNaN(num)) return 1;
+        return Math.max(0.05, Math.min(8, num));
     }
 
     _getScopePrefix(target, scopeArg) {
@@ -465,11 +471,11 @@ class Extension {
         live.flangeWet.gain.setTargetAtTime(f.enabled ? (f.mix / 100) : 0, now, 0.015);
         live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - f.mix / 100) : 1, now, 0.015);
 
-        // Pitch Shift (Roblox-style granular delay shifter)
+        // Pitch Shift (Roblox PitchShiftSoundEffect.Octave multiplier: 1 = normal, 2 = +1 octave, 0.5 = -1 octave)
         const ps = state.pitchShift;
-        const semitones = Math.max(-24, Math.min(24, Number(ps.pitch) || 0));
-        const ratio = Math.pow(2, semitones / 12);
-        const grainSizeSec = 0.05; // 50ms grain window
+        const rawOctave = Number(ps.octave);
+        const ratio = Math.max(0.25, Math.min(4, Number.isNaN(rawOctave) ? 1 : rawOctave));
+        const grainSizeSec = 0.05;
         const phasorFreq = (1 - ratio) / grainSizeSec;
         const sawScale = (1 - ratio) * grainSizeSec;
         live.pitchPhasor.frequency.setTargetAtTime(Math.abs(phasorFreq) || 0.0001, now, 0.015);
@@ -481,7 +487,7 @@ class Extension {
         live.pitchDelayA.delayTime.setTargetAtTime(grainSizeSec * 0.5, now, 0.015);
         live.pitchDelayB.delayTime.setTargetAtTime(grainSizeSec * 0.5, now, 0.015);
         const psMix = Math.max(0, Math.min(100, Number(ps.mix) || 0)) / 100;
-        const activePsMix = (ps.enabled && semitones !== 0) ? psMix : 0;
+        const activePsMix = (ps.enabled && Math.abs(ratio - 1) > 0.0001) ? psMix : 0;
         live.pitchWet.gain.setTargetAtTime(activePsMix, now, 0.015);
         live.pitchDry.gain.setTargetAtTime(1 - activePsMix, now, 0.015);
 
@@ -754,18 +760,18 @@ class Extension {
 
         const targetSoundName = String(args.SOUND);
         const property = String(args.PROPERTY);
-        const rawValue = Number(args.VALUE) || 0;
+        const rawValue = Number(args.VALUE);
 
         Array.from(set).forEach((entry) => {
             if (entry.soundName === targetSoundName) {
                 try {
                     if (property === 'volume') {
-                        const vol = Math.max(0, Math.min(200, rawValue)) / 100;
+                        const vol = Math.max(0, Math.min(200, Number.isNaN(rawValue) ? 100 : rawValue)) / 100;
                         entry.gain.gain.value = vol;
                     } else if (property === 'pitch') {
-                        entry.source.playbackRate.value = Math.pow(2, rawValue / 12);
+                        entry.source.playbackRate.value = this._clampPlaybackSpeed(rawValue);
                     } else if (property === 'pan') {
-                        const panVal = Math.max(-100, Math.min(100, rawValue)) / 100;
+                        const panVal = Math.max(-100, Math.min(100, Number.isNaN(rawValue) ? 0 : rawValue)) / 100;
                         if (entry.panner && entry.panner.pan) {
                             entry.panner.pan.value = panVal;
                         }
@@ -937,7 +943,7 @@ class Extension {
                 }
 
                 const volume = Math.max(0, Math.min(200, Number(args.VOL) || 0)) / 100;
-                const pitch = Number(args.PITCH) || 0;
+                const speed = this._clampPlaybackSpeed(args.PITCH);
                 const pan = Math.max(-100, Math.min(100, Number(args.PAN) || 0)) / 100;
                 const isLooping = String(args.LOOP) === 'on';
 
@@ -952,7 +958,7 @@ class Extension {
 
                     const source = audioContext.createBufferSource();
                     source.buffer = buffer;
-                    source.playbackRate.value = Math.pow(2, pitch / 12);
+                    source.playbackRate.value = speed;
                     source.loop = isLooping;
 
                     const gain = audioContext.createGain();
@@ -1063,7 +1069,7 @@ window.tempExt = {
     l10n: {
         en: {
             'polyphonicSounds.name': 'Polyphonic & Clone Sounds',
-            'polyphonicSounds.description': 'Play overlapping sounds with volume, pitch, pan, loop controls, per-sound or all-sound SFX chains (distortion, echo, flange, pitch shift, EQ), and live modifiers.'
+            'polyphonicSounds.description': 'Play overlapping sounds with volume, Roblox-style speed/octave pitch shift, pan, loop controls, per-sound or all-sound SFX chains, and live modifiers.'
         }
     }
 };
