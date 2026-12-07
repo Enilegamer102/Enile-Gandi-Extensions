@@ -5,6 +5,8 @@ class Extension {
         this.bufferCache = new Map();    // assetId -> Promise<AudioBuffer>
         this.effectStates = new Map();   // fxKey -> { distortion, echo, flange, chorus, pitchShift, eq, reverb, tremolo }
         this.liveFxNodes = new Map();    // fxKey -> built Web Audio node references
+        this.echoUnits = new Map();      // fxKey -> Set of per-sound echo units (so volume can sit AFTER the echo)
+        this.activeTails = new Map();    // target.id -> Set of entries whose source ended but whose echo tail is still sounding
         this.lfoBufferCache = new WeakMap(); // AudioContext -> { pitch, chorus } looping control buffers
 
         // Tunable constants for the Roblox-style modulation effects
@@ -22,12 +24,13 @@ class Extension {
         if (runtime && runtime.on) {
             runtime.on('PROJECT_START', () => this._resetAllEffectsAndTeardown());
             runtime.on('PROJECT_STOP_ALL', () => {
-                this._stopAll();
+                this._stopAll(true);
                 this._resetAllEffectsAndTeardown();
             });
             runtime.on('targetWasRemoved', (target) => {
                 if (target) {
-                    this._stopTarget(target.id);
+                    this._stopTarget(target.id, true);
+                    this._killTails(target.id);
                     this._cleanupTargetFx(`clone:${target.id}`);
                 }
             });
@@ -383,6 +386,7 @@ class Extension {
             this._syncLiveFx(fxKey);
         });
         this._teardownAllFx();
+        this._killAllTails();
         this.effectStates.clear();
     }
 
@@ -586,6 +590,124 @@ class Extension {
         return buf;
     }
 
+    /* ---------- Per-sound echo (sits BEFORE the volume gain) ---------- */
+
+    // Roblox EchoSoundEffect: Delay 0.01..5 s, Feedback 0..1, DryLevel / WetLevel -80..10 dB.
+    // Each playing sound gets its own echo unit. The sound's volume gain is placed AFTER the echo, so a
+    // volume change scales the dry sound and every echo (including the tail still in the delay line)
+    // immediately, instead of only affecting what has not entered the echo yet.
+    _createEchoUnit(audioContext, fxKey) {
+        const input = audioContext.createGain();
+        const output = audioContext.createGain();
+        const dry = audioContext.createGain();
+        const delay = audioContext.createDelay(5.5);
+        const feedback = audioContext.createGain();
+        const wet = audioContext.createGain();
+
+        input.connect(dry);
+        dry.connect(output);
+        input.connect(delay);
+        delay.connect(feedback);
+        feedback.connect(delay);
+        delay.connect(wet);
+        wet.connect(output);
+
+        const unit = { fxKey, audioContext, input, output, dry, delay, feedback, wet };
+        if (!this.echoUnits.has(fxKey)) this.echoUnits.set(fxKey, new Set());
+        this.echoUnits.get(fxKey).add(unit);
+        this._syncEchoUnit(unit, true);
+        return unit;
+    }
+
+    _syncEchoUnit(unit, immediate = false) {
+        const e = this._getEffectState(unit.fxKey).echo;
+        const now = unit.audioContext.currentTime;
+        const ramp = (param, value) => {
+            if (immediate) param.value = value;
+            else param.setTargetAtTime(value, now, 0.015);
+        };
+        const delaySec = this._clampNum(e.delay, 0.01, 5, 1);
+        const fb = this._clampNum(e.feedback, 0, 1, 0.5);
+        const dryGain = this._dbToGain(this._clampRobloxDb(e.dryLevel));
+        const wetGain = this._dbToGain(this._clampRobloxDb(e.wetLevel));
+        ramp(unit.delay.delayTime, delaySec);
+        ramp(unit.feedback.gain, e.enabled ? fb : 0);
+        ramp(unit.wet.gain, e.enabled ? wetGain : 0);
+        ramp(unit.dry.gain, e.enabled ? dryGain : 1);
+    }
+
+    _syncEchoUnits(fxKey) {
+        const units = this.echoUnits.get(fxKey);
+        if (!units) return;
+        units.forEach((unit) => this._syncEchoUnit(unit, false));
+    }
+
+    _removeEchoUnit(unit) {
+        [unit.input, unit.dry, unit.delay, unit.feedback, unit.wet, unit.output].forEach((node) => {
+            try { node.disconnect(); } catch (e) { /* ignore */ }
+        });
+        const set = this.echoUnits.get(unit.fxKey);
+        if (set) {
+            set.delete(unit);
+            if (set.size === 0) this.echoUnits.delete(unit.fxKey);
+        }
+    }
+
+    // Seconds until the echo of a finished sound has decayed below about -70 dB (capped at 60 s).
+    _echoTailSeconds(entry) {
+        let total = 0;
+        (entry.echoUnits || []).forEach((unit) => {
+            const e = this._getEffectState(unit.fxKey).echo;
+            const delaySec = this._clampNum(e.delay, 0.01, 5, 1);
+            const fb = this._clampNum(e.feedback, 0, 1, 0.5);
+            const wetOn = e.enabled && this._dbToGain(this._clampRobloxDb(e.wetLevel)) > 0;
+            if (!wetOn) return;
+            const repeats = fb < 0.001 ? 1 : (fb >= 0.999 ? 60 : Math.ceil(Math.log(0.0003) / Math.log(fb)) + 1);
+            total += delaySec * repeats;
+        });
+        return Math.min(60, total);
+    }
+
+    _disposeEntry(entry) {
+        try { entry.gain.disconnect(); } catch (e) { /* ignore */ }
+        try { entry.panner.disconnect(); } catch (e) { /* ignore */ }
+        (entry.echoUnits || []).forEach((unit) => this._removeEchoUnit(unit));
+        entry.echoUnits = [];
+    }
+
+    // The source has finished but its echoes are still ringing: keep the entry (and its volume/pan
+    // controls) alive until the tail fades out.
+    _beginTail(cloneId, entry) {
+        const seconds = this._echoTailSeconds(entry);
+        if (seconds <= 0) {
+            this._disposeEntry(entry);
+            return;
+        }
+        if (!this.activeTails.has(cloneId)) this.activeTails.set(cloneId, new Set());
+        this.activeTails.get(cloneId).add(entry);
+        entry.tailTimer = setTimeout(() => this._endTail(cloneId, entry), seconds * 1000 + 100);
+    }
+
+    _endTail(cloneId, entry) {
+        clearTimeout(entry.tailTimer);
+        const set = this.activeTails.get(cloneId);
+        if (set) {
+            set.delete(entry);
+            if (set.size === 0) this.activeTails.delete(cloneId);
+        }
+        this._disposeEntry(entry);
+    }
+
+    _killTails(cloneId) {
+        const set = this.activeTails.get(cloneId);
+        if (!set) return;
+        Array.from(set).forEach((entry) => this._endTail(cloneId, entry));
+    }
+
+    _killAllTails() {
+        Array.from(this.activeTails.keys()).forEach((id) => this._killTails(id));
+    }
+
     _clampRobloxDb(val) {
         const num = Number(val);
         if (Number.isNaN(num)) return 0;
@@ -598,6 +720,7 @@ class Extension {
     }
 
     _syncLiveFx(fxKey, immediate = false) {
+        this._syncEchoUnits(fxKey);
         const live = this.liveFxNodes.get(fxKey);
         if (!live) return;
         const state = this._getEffectState(fxKey);
@@ -618,17 +741,6 @@ class Extension {
         ramp(live.distortionDrive.gain, distActive ? this._distortionDriveGain(distLevel) : 1);
         ramp(live.distortionWet.gain, distActive ? distMix : 0);
         ramp(live.distortionDry.gain, distActive ? (1 - distMix) : 1);
-
-        // Echo (Roblox Delay 0.01..5s, Feedback 0..1, DryLevel/WetLevel -80..10 dB)
-        const e = state.echo;
-        const clampedDelay = Math.max(0.01, Math.min(5.0, Number(e.delay) || 1));
-        const clampedEchoFb = Math.max(0, Math.min(1.0, Number(e.feedback) || 0));
-        const dryGain = this._dbToGain(this._clampRobloxDb(e.dryLevel));
-        const wetGain = this._dbToGain(this._clampRobloxDb(e.wetLevel));
-        ramp(live.echoDelay.delayTime, clampedDelay);
-        ramp(live.echoFeedback.gain, e.enabled ? clampedEchoFb : 0);
-        ramp(live.echoWet.gain, e.enabled ? wetGain : 0);
-        ramp(live.echoDry.gain, e.enabled ? dryGain : 1);
 
         // Flange (Roblox: Depth 0.01..1 = fraction of a 40 ms max offset, Mix 0..1 = level of the
         // delayed copy added on top of the original, Rate 0..20 Hz). The delayed copy sweeps
@@ -757,25 +869,7 @@ class Extension {
         distortionShaper.connect(distortionWet);
         distortionWet.connect(distOut);
 
-        // 2. Echo stage (Roblox DryLevel + Feedback + WetLevel)
-        const echoIn = audioContext.createGain();
-        const echoOut = audioContext.createGain();
-        const echoDry = audioContext.createGain();
-        const echoDelay = audioContext.createDelay(5.5);
-        const echoFeedback = audioContext.createGain();
-        const echoWet = audioContext.createGain();
-
-        distOut.connect(echoIn);
-        echoIn.connect(echoDry);
-        echoDry.connect(echoOut);
-
-        echoIn.connect(echoDelay);
-        echoDelay.connect(echoFeedback);
-        echoFeedback.connect(echoDelay);
-        echoDelay.connect(echoWet);
-        echoWet.connect(echoOut);
-
-        // 3. Flange stage (delayed copy swept by a sine LFO, added to the dry signal)
+        // 2. Flange stage (echo now lives per sound, before the volume gain) (delayed copy swept by a sine LFO, added to the dry signal)
         const flangeIn = audioContext.createGain();
         const flangeOut = audioContext.createGain();
         const flangeDry = audioContext.createGain();
@@ -785,7 +879,7 @@ class Extension {
         const flangeDepthGain = audioContext.createGain();
         const flangeWet = audioContext.createGain();
 
-        echoOut.connect(flangeIn);
+        distOut.connect(flangeIn);
         flangeIn.connect(flangeDry);
         flangeDry.connect(flangeOut);
 
@@ -795,7 +889,7 @@ class Extension {
         flangeDelay.connect(flangeWet);
         flangeWet.connect(flangeOut);
 
-        // 4. Chorus stage (3 detuned voices, LFOs 120 degrees apart, added to the dry signal)
+        // 3. Chorus stage (3 detuned voices, LFOs 120 degrees apart, added to the dry signal)
         const chorusIn = audioContext.createGain();
         const chorusOut = audioContext.createGain();
         const chorusDry = audioContext.createGain();
@@ -824,7 +918,7 @@ class Extension {
             chorusNodes[`chorusVoice${v}`] = voiceGain;
         }
 
-        // 5. Pitch Shift stage (dual-tap sawtooth-ramped delay, Hann-windowed crossfade)
+        // 4. Pitch Shift stage (dual-tap sawtooth-ramped delay, Hann-windowed crossfade)
         const pitchIn = audioContext.createGain();
         const pitchOut = audioContext.createGain();
         const pitchDry = audioContext.createGain();
@@ -872,7 +966,7 @@ class Extension {
 
         pitchWet.connect(pitchOut);
 
-        // 6. Equalizer stage (Roblox LowGain <=400Hz, MidGain 400-4000Hz, HighGain >=4000Hz)
+        // 5. Equalizer stage (Roblox LowGain <=400Hz, MidGain 400-4000Hz, HighGain >=4000Hz)
         const eqLow = audioContext.createBiquadFilter();
         eqLow.type = 'lowshelf';
         eqLow.frequency.value = 400;
@@ -890,7 +984,7 @@ class Extension {
         eqLow.connect(eqMid);
         eqMid.connect(eqHigh);
 
-        // 7. Reverb stage (Roblox DecayTime, Density, Diffusion, DryLevel, WetLevel)
+        // 6. Reverb stage (Roblox DecayTime, Density, Diffusion, DryLevel, WetLevel)
         const reverbIn = audioContext.createGain();
         const reverbOut = audioContext.createGain();
         const reverbDry = audioContext.createGain();
@@ -905,7 +999,7 @@ class Extension {
         reverbConvolver.connect(reverbWet);
         reverbWet.connect(reverbOut);
 
-        // 8. Tremolo stage (Roblox Depth, Duty, Frequency)
+        // 7. Tremolo stage (Roblox Depth, Duty, Frequency)
         const tremoloBypassGain = audioContext.createGain();
         const tremoloModGain = audioContext.createGain();
         const tremoloLfo = audioContext.createOscillator();
@@ -935,10 +1029,6 @@ class Extension {
             distortionShaper,
             distortionWet,
             distortionDry,
-            echoDelay,
-            echoFeedback,
-            echoWet,
-            echoDry,
             flangeLfo,
             flangeDelay,
             flangeDepthGain,
@@ -1019,7 +1109,6 @@ class Extension {
         const state = this._getEffectState(fxKey);
         return Boolean(
             state.distortion.enabled ||
-            state.echo.enabled ||
             state.flange.enabled ||
             state.chorus.enabled ||
             state.pitchShift.enabled ||
@@ -1044,14 +1133,18 @@ class Extension {
     setSoundProperty(args, util) {
         if (!util.target) return;
         const cloneId = util.target.id;
-        const set = this.activeSounds.get(cloneId);
-        if (!set) return;
+        // Include sounds whose source has ended but whose echo tail is still sounding.
+        const entries = [
+            ...(this.activeSounds.get(cloneId) || []),
+            ...(this.activeTails.get(cloneId) || [])
+        ];
+        if (entries.length === 0) return;
 
         const targetSoundName = String(args.SOUND);
         const property = String(args.PROPERTY);
         const rawValue = Number(args.VALUE);
 
-        Array.from(set).forEach((entry) => {
+        entries.forEach((entry) => {
             if (entry.soundName === targetSoundName) {
                 try {
                     if (property === 'volume') {
@@ -1308,7 +1401,21 @@ class Extension {
                         }
                     }
 
-                    source.connect(gain);
+                    // Per-sound echo comes BEFORE the volume gain so volume changes also scale the echoes.
+                    const echoUnits = [];
+                    candidateKeys.forEach((key) => {
+                        const st = this.effectStates.get(key);
+                        if (st && st.echo.enabled) {
+                            echoUnits.push(this._createEchoUnit(audioContext, key));
+                        }
+                    });
+
+                    let signal = source;
+                    echoUnits.forEach((unit) => {
+                        signal.connect(unit.input);
+                        signal = unit.output;
+                    });
+                    signal.connect(gain);
                     gain.connect(panner);
                     panner.connect(chainTail);
 
@@ -1316,6 +1423,7 @@ class Extension {
                         source,
                         gain,
                         panner,
+                        echoUnits,
                         finish: () => {
                             onEndedCallback();
                         },
@@ -1333,11 +1441,12 @@ class Extension {
                             set.delete(entry);
                             if (set.size === 0) this.activeSounds.delete(cloneId);
                         }
-                        try {
-                            source.disconnect();
-                            gain.disconnect();
-                            panner.disconnect();
-                        } catch (e) { /* ignore */ }
+                        try { source.disconnect(); } catch (e) { /* ignore */ }
+                        if (entry.echoUnits.length > 0 && !entry.killed) {
+                            this._beginTail(cloneId, entry);
+                        } else {
+                            this._disposeEntry(entry);
+                        }
                         onEndedCallback();
                     };
 
@@ -1360,18 +1469,23 @@ class Extension {
         });
     }
 
-    _stopTarget(cloneId) {
+    // killTail = true also cuts any echo tail immediately (used when the project stops / a clone is removed).
+    _stopTarget(cloneId, killTail = false) {
         const set = this.activeSounds.get(cloneId);
         if (!set) return;
-        Array.from(set).forEach(({ source, finish }) => {
-            try { source.stop(); } catch (e) { /* already stopped */ }
-            finish();
+        Array.from(set).forEach((entry) => {
+            try { entry.source.stop(); } catch (e) { /* already stopped */ }
+            if (killTail) {
+                entry.killed = true;
+                this._disposeEntry(entry);
+            }
+            entry.finish();
         });
         this.activeSounds.delete(cloneId);
     }
 
-    _stopAll() {
-        Array.from(this.activeSounds.keys()).forEach(id => this._stopTarget(id));
+    _stopAll(killTail = false) {
+        Array.from(this.activeSounds.keys()).forEach(id => this._stopTarget(id, killTail));
     }
 }
 
