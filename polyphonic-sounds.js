@@ -3,13 +3,14 @@ class Extension {
         this.runtime = runtime;
         this.activeSounds = new Map();   // target.id -> Set of { source, gain, panner, finish, soundName }
         this.bufferCache = new Map();    // assetId -> Promise<AudioBuffer>
-        this.effectStates = new Map();   // fxKey -> { distortion: {...}, echo: {...}, flange: {...}, eq: {...} }
+        this.effectStates = new Map();   // fxKey -> { distortion, echo, flange, pitchShift, eq }
         this.liveFxNodes = new Map();    // fxKey -> built Web Audio node references
 
         if (runtime && runtime.on) {
+            runtime.on('PROJECT_START', () => this._resetAllEffectsAndTeardown());
             runtime.on('PROJECT_STOP_ALL', () => {
                 this._stopAll();
-                this._teardownAllFx();
+                this._resetAllEffectsAndTeardown();
             });
             runtime.on('targetWasRemoved', (target) => {
                 if (target) {
@@ -74,14 +75,14 @@ class Extension {
                 },
                 {
                     blockType: 'label',
-                    text: 'SFX Control (Distortion / Echo / Flange / EQ)'
+                    text: 'SFX Control (Distortion / Echo / Flange / Pitch Shift / EQ)'
                 },
                 {
                     opcode: 'setEffectEnabled',
                     blockType: 'command',
                     text: 'set [EFFECT] [STATE] for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
-                        EFFECT: { type: 'string', menu: 'effectMenu', defaultValue: 'distortion' },
+                        EFFECT: { type: 'string', menu: 'toggleEffectMenu', defaultValue: 'distortion' },
                         STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
@@ -140,6 +141,17 @@ class Extension {
                     arguments: {
                         FLANGE_PROP: { type: 'string', menu: 'flangePropMenu', defaultValue: 'rate' },
                         VALUE: { type: 'number', defaultValue: 1.5 },
+                        TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
+                        SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
+                    }
+                },
+                {
+                    opcode: 'setPitchShiftProperty',
+                    blockType: 'command',
+                    text: 'set pitch shift [PITCH_PROP] to [VALUE] for sound [TARGET_SOUND] in [SCOPE]',
+                    arguments: {
+                        PITCH_PROP: { type: 'string', menu: 'pitchShiftPropMenu', defaultValue: 'pitch' },
+                        VALUE: { type: 'number', defaultValue: 0 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
                     }
@@ -218,11 +230,22 @@ class Extension {
                         { text: 'whole sprite', value: 'whole sprite' }
                     ]
                 },
+                toggleEffectMenu: {
+                    items: [
+                        { text: 'all', value: 'all' },
+                        { text: 'distortion', value: 'distortion' },
+                        { text: 'echo', value: 'echo' },
+                        { text: 'flange', value: 'flange' },
+                        { text: 'pitch shift', value: 'pitchShift' },
+                        { text: 'equalizer', value: 'eq' }
+                    ]
+                },
                 effectMenu: {
                     items: [
                         { text: 'distortion', value: 'distortion' },
                         { text: 'echo', value: 'echo' },
                         { text: 'flange', value: 'flange' },
+                        { text: 'pitch shift', value: 'pitchShift' },
                         { text: 'equalizer', value: 'eq' }
                     ]
                 },
@@ -232,6 +255,7 @@ class Extension {
                         { text: 'distortion', value: 'distortion' },
                         { text: 'echo', value: 'echo' },
                         { text: 'flange', value: 'flange' },
+                        { text: 'pitch shift', value: 'pitchShift' },
                         { text: 'equalizer', value: 'eq' }
                     ]
                 },
@@ -256,6 +280,12 @@ class Extension {
                         { text: 'mix (0-100)', value: 'mix' }
                     ]
                 },
+                pitchShiftPropMenu: {
+                    items: [
+                        { text: 'pitch (semitones)', value: 'pitch' },
+                        { text: 'mix (0-100)', value: 'mix' }
+                    ]
+                },
                 eqPropMenu: {
                     items: [
                         { text: 'low (dB)', value: 'low' },
@@ -272,6 +302,7 @@ class Extension {
                         { text: 'feedback', value: 'feedback' },
                         { text: 'rate', value: 'rate' },
                         { text: 'depth', value: 'depth' },
+                        { text: 'pitch', value: 'pitch' },
                         { text: 'low', value: 'low' },
                         { text: 'mid', value: 'mid' },
                         { text: 'high', value: 'high' },
@@ -308,8 +339,14 @@ class Extension {
             distortion: { enabled: false, amount: 50, mix: 100 },
             echo: { enabled: false, delay: 0.25, feedback: 40, mix: 45 },
             flange: { enabled: false, rate: 1.5, depth: 50, feedback: 40, mix: 50 },
+            pitchShift: { enabled: false, pitch: 0, mix: 100 },
             eq: { enabled: false, low: 0, mid: 0, high: 0, mix: 100 }
         };
+    }
+
+    _resetAllEffectsAndTeardown() {
+        this._teardownAllFx();
+        this.effectStates.clear();
     }
 
     _getScopePrefix(target, scopeArg) {
@@ -374,6 +411,24 @@ class Extension {
         return curve;
     }
 
+    _makeSawtoothCurve(length) {
+        const curve = new Float32Array(length);
+        for (let i = 0; i < length; i++) {
+            const norm = i / length;
+            curve[i] = ((norm * 2) % 2) - 1;
+        }
+        return curve;
+    }
+
+    _makePitchShiftWindowCurve(length, phaseOffset) {
+        const curve = new Float32Array(length);
+        for (let i = 0; i < length; i++) {
+            const phase = ((i / length) + phaseOffset) % 1;
+            curve[i] = 0.5 * (1 - Math.cos(2 * Math.PI * phase));
+        }
+        return curve;
+    }
+
     _clampDb(val) {
         return Math.max(-24, Math.min(24, Number(val) || 0));
     }
@@ -409,6 +464,26 @@ class Extension {
         live.flangeFeedback.gain.setTargetAtTime(f.enabled ? flangeFb : 0, now, 0.015);
         live.flangeWet.gain.setTargetAtTime(f.enabled ? (f.mix / 100) : 0, now, 0.015);
         live.flangeDry.gain.setTargetAtTime(f.enabled ? (1 - f.mix / 100) : 1, now, 0.015);
+
+        // Pitch Shift (Roblox-style granular delay shifter)
+        const ps = state.pitchShift;
+        const semitones = Math.max(-24, Math.min(24, Number(ps.pitch) || 0));
+        const ratio = Math.pow(2, semitones / 12);
+        const grainSizeSec = 0.05; // 50ms grain window
+        const phasorFreq = (1 - ratio) / grainSizeSec;
+        const sawScale = (1 - ratio) * grainSizeSec;
+        live.pitchPhasor.frequency.setTargetAtTime(Math.abs(phasorFreq) || 0.0001, now, 0.015);
+        live.pitchSawGain.gain.setTargetAtTime(
+            phasorFreq >= 0 ? Math.abs(sawScale) : -Math.abs(sawScale),
+            now,
+            0.015
+        );
+        live.pitchDelayA.delayTime.setTargetAtTime(grainSizeSec * 0.5, now, 0.015);
+        live.pitchDelayB.delayTime.setTargetAtTime(grainSizeSec * 0.5, now, 0.015);
+        const psMix = Math.max(0, Math.min(100, Number(ps.mix) || 0)) / 100;
+        const activePsMix = (ps.enabled && semitones !== 0) ? psMix : 0;
+        live.pitchWet.gain.setTargetAtTime(activePsMix, now, 0.015);
+        live.pitchDry.gain.setTargetAtTime(1 - activePsMix, now, 0.015);
 
         // Equalizer (3-band)
         const eq = state.eq;
@@ -489,7 +564,55 @@ class Extension {
         flangeBaseDelay.connect(flangeWet);
         flangeWet.connect(flangeOut);
 
-        // 4. Equalizer stage (3-band parallel dry/wet)
+        // 4. Pitch Shift stage (dual-grain modulated delay lines)
+        const pitchIn = audioContext.createGain();
+        const pitchOut = audioContext.createGain();
+        const pitchDry = audioContext.createGain();
+        const pitchWet = audioContext.createGain();
+
+        const pitchPhasor = audioContext.createOscillator();
+        pitchPhasor.type = 'sine';
+        const pitchSawShaper = audioContext.createWaveShaper();
+        pitchSawShaper.curve = this._makeSawtoothCurve(2048);
+        const pitchSawGain = audioContext.createGain();
+
+        const pitchDelayA = audioContext.createDelay(0.2);
+        const pitchWinA = audioContext.createWaveShaper();
+        pitchWinA.curve = this._makePitchShiftWindowCurve(2048, 0);
+        const pitchGainA = audioContext.createGain();
+        pitchGainA.gain.value = 0;
+
+        const pitchDelayB = audioContext.createDelay(0.2);
+        const pitchWinB = audioContext.createWaveShaper();
+        pitchWinB.curve = this._makePitchShiftWindowCurve(2048, 0.5);
+        const pitchGainB = audioContext.createGain();
+        pitchGainB.gain.value = 0;
+
+        flangeOut.connect(pitchIn);
+        pitchIn.connect(pitchDry);
+        pitchDry.connect(pitchOut);
+
+        pitchPhasor.connect(pitchSawShaper);
+        pitchSawShaper.connect(pitchSawGain);
+        pitchSawGain.connect(pitchDelayA.delayTime);
+        pitchSawGain.connect(pitchDelayB.delayTime);
+
+        pitchPhasor.connect(pitchWinA);
+        pitchWinA.connect(pitchGainA.gain);
+        pitchPhasor.connect(pitchWinB);
+        pitchWinB.connect(pitchGainB.gain);
+
+        pitchIn.connect(pitchDelayA);
+        pitchDelayA.connect(pitchGainA);
+        pitchGainA.connect(pitchWet);
+
+        pitchIn.connect(pitchDelayB);
+        pitchDelayB.connect(pitchGainB);
+        pitchGainB.connect(pitchWet);
+
+        pitchWet.connect(pitchOut);
+
+        // 5. Equalizer stage (3-band parallel dry/wet)
         const eqIn = audioContext.createGain();
         const eqLow = audioContext.createBiquadFilter();
         eqLow.type = 'lowshelf';
@@ -507,7 +630,7 @@ class Extension {
         const eqWet = audioContext.createGain();
         const eqDry = audioContext.createGain();
 
-        flangeOut.connect(eqIn);
+        pitchOut.connect(eqIn);
         eqIn.connect(eqDry);
         eqDry.connect(outputNode);
 
@@ -519,6 +642,7 @@ class Extension {
 
         outputNode.connect(destinationNode);
         flangeLfo.start(0);
+        pitchPhasor.start(0);
 
         const bundle = {
             audioContext,
@@ -535,6 +659,17 @@ class Extension {
             flangeFeedback,
             flangeWet,
             flangeDry,
+            pitchPhasor,
+            pitchSawShaper,
+            pitchSawGain,
+            pitchDelayA,
+            pitchWinA,
+            pitchGainA,
+            pitchDelayB,
+            pitchWinB,
+            pitchGainB,
+            pitchWet,
+            pitchDry,
             eqLow,
             eqMid,
             eqHigh,
@@ -551,6 +686,7 @@ class Extension {
         const bundle = this.liveFxNodes.get(fxKey);
         if (!bundle) return;
         try { bundle.flangeLfo.stop(); } catch (e) { /* already stopped */ }
+        try { bundle.pitchPhasor.stop(); } catch (e) { /* already stopped */ }
         Object.values(bundle).forEach((node) => {
             if (node && typeof node.disconnect === 'function') {
                 try { node.disconnect(); } catch (e) { /* ignore */ }
@@ -593,6 +729,7 @@ class Extension {
             state.distortion.enabled ||
             state.echo.enabled ||
             state.flange.enabled ||
+            state.pitchShift.enabled ||
             state.eq.enabled
         );
     }
@@ -641,10 +778,22 @@ class Extension {
     setEffectEnabled(args, util) {
         if (!util || !util.target) return;
         const effectName = String(args.EFFECT);
+        const isEnabled = String(args.STATE) === 'on';
         const fxKey = this._getFxKey(util.target, args.SCOPE, args.TARGET_SOUND);
         const state = this._getEffectState(fxKey);
+
+        if (effectName === 'all') {
+            Object.keys(state).forEach((k) => {
+                if (state[k] && typeof state[k].enabled === 'boolean') {
+                    state[k].enabled = isEnabled;
+                }
+            });
+            this._syncLiveFx(fxKey);
+            return;
+        }
+
         if (!state[effectName]) return;
-        state[effectName].enabled = String(args.STATE) === 'on';
+        state[effectName].enabled = isEnabled;
         this._syncLiveFx(fxKey);
     }
 
@@ -681,6 +830,10 @@ class Extension {
 
     setFlangeProperty(args, util) {
         this._setEffectProp('flange', String(args.FLANGE_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
+    }
+
+    setPitchShiftProperty(args, util) {
+        this._setEffectProp('pitchShift', String(args.PITCH_PROP), args.VALUE, args.TARGET_SOUND, args.SCOPE, util);
     }
 
     setEqProperty(args, util) {
@@ -910,7 +1063,7 @@ window.tempExt = {
     l10n: {
         en: {
             'polyphonicSounds.name': 'Polyphonic & Clone Sounds',
-            'polyphonicSounds.description': 'Play overlapping sounds with volume, pitch, pan, loop controls, per-sound or all-sound SFX chains (distortion, echo, flange, EQ), and live modifiers.'
+            'polyphonicSounds.description': 'Play overlapping sounds with volume, pitch, pan, loop controls, per-sound or all-sound SFX chains (distortion, echo, flange, pitch shift, EQ), and live modifiers.'
         }
     }
 };
