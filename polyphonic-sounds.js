@@ -12,6 +12,7 @@ class Extension {
             flangeMaxOffsetSec: 0.04,   // Roblox docs: flange Depth is a fraction of a 40 ms max offset
             flangeMinDelaySec: 0.0002,  // tiny floor so the comb never collapses to exactly 0 delay
             pitchGrainSec: 0.05,        // sweep window of the dual-tap pitch shifter
+            distortionMaxGain: 1000,    // drive gain cap (60 dB) so Level = 1 is a square-ish fuzz instead of infinite gain
             pitchBufLen: 4096,          // samples in the looping ramp/window control buffer
             chorusBaseDelaysSec: [0.020, 0.025, 0.030], // three voices
             chorusMaxModSec: 0.012,     // modulation amplitude at Depth = 1
@@ -95,7 +96,7 @@ class Extension {
                     text: 'set distortion [STATE] level [LEVEL] (0-1) mix [MIX]% for sound [TARGET_SOUND] in [SCOPE]',
                     arguments: {
                         STATE: { type: 'string', menu: 'toggleMenu', defaultValue: 'on' },
-                        LEVEL: { type: 'number', defaultValue: 0.5 },
+                        LEVEL: { type: 'number', defaultValue: 0.75 },
                         MIX: { type: 'number', defaultValue: 100 },
                         TARGET_SOUND: { type: 'string', menu: 'targetSoundsMenu', defaultValue: '__ALL__' },
                         SCOPE: { type: 'string', menu: 'scopeMenu', defaultValue: 'this clone' }
@@ -356,7 +357,7 @@ class Extension {
 
     _createDefaultEffects() {
         return {
-            distortion: { enabled: false, level: 0.5, mix: 100 },
+            distortion: { enabled: false, level: 0.75, mix: 100 },
             echo: { enabled: false, delay: 1, dryLevel: 0, feedback: 0.5, wetLevel: 0 },
             flange: { enabled: false, depth: 0.45, mix: 0.85, rate: 5 },
             chorus: { enabled: false, depth: 0.15, mix: 0.5, rate: 0.5 },
@@ -466,27 +467,15 @@ class Extension {
         this._syncLiveFx(fxKey);
     }
 
-    // Roblox DistortionSoundEffect-style curve: Level in [0..1], 0 = clean/no distortion, higher = fuzz/clip overdrive
-    _makeDistortionCurve(level) {
-        const clamped = Math.max(0, Math.min(1, Number(level) || 0));
-        const samples = 44100;
-        const curve = new Float32Array(samples);
-        if (clamped <= 0) {
-            for (let i = 0; i < samples; ++i) {
-                curve[i] = (i * 2) / samples - 1;
-            }
-            return curve;
-        }
-
-        const drive = 1 + Math.pow(clamped, 1.55) * 48;
-        const fuzzAmt = Math.pow(clamped, 1.3) * 0.14;
-        for (let i = 0; i < samples; ++i) {
-            const x = (i * 2) / samples - 1;
-            const driven = Math.tanh(x * drive) / Math.tanh(drive);
-            const fuzz = fuzzAmt * Math.sin(x * 95) * Math.min(1, Math.abs(x) * 2.5);
-            curve[i] = Math.max(-1, Math.min(1, driven + fuzz));
-        }
-        return curve;
+    // Roblox DistortionSoundEffect: Level 0..1, 0 = no distortion at all. Roblox describes it as overdriving
+    // old audio gear: clipping plus a general fuzziness. Modelled as input drive gain = 1 / (1 - Level)
+    // feeding a hard clipper at +/-1: Level 0 -> x1 (clean), 0.5 -> x2 (+6 dB), 0.75 -> x4 (+12 dB),
+    // 0.9 -> x10, approaching a square wave as Level -> 1. The clipper is a 2-point identity curve; a
+    // WaveShaper clamps anything beyond +/-1 to the curve ends, which is exactly a hard clip.
+    _distortionDriveGain(level) {
+        const lv = this._clampNum(level, 0, 1, 0.75);
+        if (lv <= 0) return 1;
+        return Math.min(this.fxConst.distortionMaxGain, 1 / (1 - lv));
     }
 
     // Roblox TremoloSoundEffect: Depth (0..1), Duty (0..1), Frequency (0.1..20 Hz)
@@ -623,11 +612,12 @@ class Extension {
 
         // Distortion (Roblox Level 0..1)
         const d = state.distortion;
-        const distLevel = Math.max(0, Math.min(1, Number(d.level) || 0));
-        live.distortionShaper.curve = this._makeDistortionCurve(distLevel);
+        const distLevel = this._clampNum(d.level, 0, 1, 0.75);
+        const distMix = this._clampNum(d.mix, 0, 100, 100) / 100;
         const distActive = d.enabled && distLevel > 0;
-        ramp(live.distortionWet.gain, distActive ? (d.mix / 100) : 0);
-        ramp(live.distortionDry.gain, distActive ? (1 - d.mix / 100) : 1);
+        ramp(live.distortionDrive.gain, distActive ? this._distortionDriveGain(distLevel) : 1);
+        ramp(live.distortionWet.gain, distActive ? distMix : 0);
+        ramp(live.distortionDry.gain, distActive ? (1 - distMix) : 1);
 
         // Echo (Roblox Delay 0.01..5s, Feedback 0..1, DryLevel/WetLevel -80..10 dB)
         const e = state.echo;
@@ -751,8 +741,10 @@ class Extension {
         // 1. Distortion stage (parallel dry/wet)
         const distIn = audioContext.createGain();
         const distOut = audioContext.createGain();
+        const distortionDrive = audioContext.createGain();
         const distortionShaper = audioContext.createWaveShaper();
-        distortionShaper.oversample = '2x';
+        distortionShaper.curve = new Float32Array([-1, 1]); // identity inside +/-1, hard clip outside
+        distortionShaper.oversample = 'none';               // FMOD doesn't oversample; aliasing is part of the fuzz
         const distortionWet = audioContext.createGain();
         const distortionDry = audioContext.createGain();
 
@@ -760,7 +752,8 @@ class Extension {
         distIn.connect(distortionDry);
         distortionDry.connect(distOut);
 
-        distIn.connect(distortionShaper);
+        distIn.connect(distortionDrive);
+        distortionDrive.connect(distortionShaper);
         distortionShaper.connect(distortionWet);
         distortionWet.connect(distOut);
 
@@ -938,6 +931,7 @@ class Extension {
             audioContext,
             inputNode,
             outputNode,
+            distortionDrive,
             distortionShaper,
             distortionWet,
             distortionDry,
